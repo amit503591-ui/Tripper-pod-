@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">Tripper Sync</string>
+    <string name="nav_cockpit">Cockpit</string>
+    <string name="nav_navigate">Navigate</string>
+    <string name="nav_pod">Pod BLE</string>
+    <string name="pod_connected">POD SYNCED</string>
+    <string name="pod_connecting">PAIRING…</string>
+    <string name="pod_scanning">SCANNING…</string>
+    <string name="pod_disconnected">POD OFFLINE</string>
+    <string name="gps_locked">GPS LOCK</string>
+    <string name="gps_searching">NO GPS</string>
+    <string name="start_navigation">Start Ride &amp; Sync</string>
+    <string name="stop_navigation">End Ride</string>
+    <string name="reroute_now">Reroute</string>
+    <string name="scan_for_pods">Scan for Tripper Pod</string>
+    <string name="stop_scan">Stop Scan</string>
+    <string name="sync_clock">Sync Clock to Pod</string>
+    <string name="send_test_pulse">Send Turn Pulse</string>
+    <string name="search_destination_hint">Search destination, pass, or town…</string>
+    <string name="disclaimer_independent">Independent BLE navigation companion for Royal Enfield Tripper Pod &amp; compatible GATT displays.</string>
+    <string name="fgs_channel_name">Tripper Pod Sync</string>
+    <string name="fgs_channel_desc">Maintains real-time Bluetooth turn-by-turn navigation sync with your Tripper Pod.</string>
+</resources>

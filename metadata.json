@@ -1,0 +1,6 @@
+{
+  "name": "Tripper Sync",
+  "description": "Bluetooth LE turn-by-turn navigation companion for Royal Enfield Tripper Pod hardware.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
