@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.outlined.Bluetooth
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.Icon
@@ -56,10 +58,12 @@ import com.example.domain.model.NightDisplayMode
 import com.example.ui.screens.CockpitScreen
 import com.example.ui.screens.NavigateScreen
 import com.example.ui.screens.PodBleScreen
+import com.example.ui.screens.TripHistoryScreen
 import com.example.ui.theme.TripperSyncTheme
 
 private const val ROUTE_COCKPIT = "cockpit"
 private const val ROUTE_NAVIGATE = "navigate"
+private const val ROUTE_TRIPS = "trips"
 private const val ROUTE_POD = "pod"
 
 private data class TopDestination(
@@ -72,6 +76,7 @@ private data class TopDestination(
 private val TOP_DESTINATIONS = listOf(
     TopDestination(ROUTE_COCKPIT, "Cockpit", Icons.Filled.Speed, Icons.Outlined.Speed),
     TopDestination(ROUTE_NAVIGATE, "Navigate", Icons.Filled.Navigation, Icons.Outlined.Navigation),
+    TopDestination(ROUTE_TRIPS, "Trips", Icons.Filled.History, Icons.Outlined.History),
     TopDestination(ROUTE_POD, "Pod BLE", Icons.Filled.Bluetooth, Icons.Outlined.Bluetooth)
 )
 
@@ -84,6 +89,9 @@ fun TripperSyncApp(
     val gpsFix by viewModel.gpsFix.collectAsStateWithLifecycle()
     val podDisplay by viewModel.podDisplay.collectAsStateWithLifecycle()
     val activeRoute by viewModel.activeRoute.collectAsStateWithLifecycle()
+    val activeTripRecorder by viewModel.activeTripRecorder.collectAsStateWithLifecycle()
+    val tripHistory by viewModel.tripHistory.collectAsStateWithLifecycle()
+    val isSpeedAlertDismissed by viewModel.isSpeedAlertDismissed.collectAsStateWithLifecycle()
     val planner by viewModel.planner.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val incomingCall by viewModel.incomingCall.collectAsStateWithLifecycle()
@@ -247,9 +255,11 @@ fun TripperSyncApp(
                                     bleState = bleState,
                                     gpsFix = gpsFix,
                                     activeRoute = activeRoute,
+                                    activeTripRecorder = activeTripRecorder,
                                     preferences = preferences,
                                     incomingCall = incomingCall,
                                     nowPlaying = nowPlaying,
+                                    isSpeedAlertDismissed = isSpeedAlertDismissed,
                                     isBridgeGranted = isBridgeGranted,
                                     isOnline = isOnline,
                                     hasOfflineRoute = planner.hasOfflineCachedRoute,
@@ -257,6 +267,7 @@ fun TripperSyncApp(
                                     isExpandedScreen = isExpandedScreen,
                                     onSelectMode = viewModel::setPodMode,
                                     onSelectClockTheme = viewModel::setClockTheme,
+                                    onSelectDialTheme = viewModel::setDialTheme,
                                     onCycleNightMode = {
                                         val all = NightDisplayMode.entries
                                         val next = all[(all.indexOf(preferences.nightDisplayMode) + 1) % all.size]
@@ -268,6 +279,7 @@ fun TripperSyncApp(
                                         viewModel.setEtaDisplayMode(next)
                                     },
                                     onOpenNavigate = { navigateToTab(ROUTE_NAVIGATE) },
+                                    onOpenTrips = { navigateToTab(ROUTE_TRIPS) },
                                     onOpenPodBle = { navigateToTab(ROUTE_POD) },
                                     onResumeOfflineRoute = { viewModel.loadOfflineCachedRouteAndStart() },
                                     onSelectRecent = { dest ->
@@ -280,6 +292,7 @@ fun TripperSyncApp(
                                     onNextStep = viewModel::inspectNextStep,
                                     onAnswerCall = viewModel::answerIncomingCall,
                                     onDeclineCall = viewModel::declineIncomingCall,
+                                    onDismissSpeedAlert = viewModel::dismissCurrentSpeedAlert,
                                     onMediaPrev = viewModel::mediaPrevious,
                                     onMediaPlayPause = viewModel::mediaPlayPause,
                                     onMediaNext = viewModel::mediaNext,
@@ -314,6 +327,20 @@ fun TripperSyncApp(
                                     },
                                     onLaunchExternalApp = viewModel::launchInExternalNavApp,
                                     onClearPlannedRoute = viewModel::clearPlannedRoute,
+                                    onRequestLocationPermission = { requestLocationPermissions() }
+                                )
+                            }
+
+                            composable(ROUTE_TRIPS) {
+                                TripHistoryScreen(
+                                    tripHistory = tripHistory,
+                                    activeRecorder = activeTripRecorder,
+                                    useImperialUnits = preferences.useImperialUnits,
+                                    hasLocationPermission = viewModel.hasLocationPermission(),
+                                    onStartFreeRide = viewModel::startManualTripRecording,
+                                    onStopAndSaveTrip = viewModel::stopAndSaveActiveTrip,
+                                    onDeleteTrip = viewModel::deleteTripRecord,
+                                    onClearAllTrips = viewModel::clearAllTripHistory,
                                     onRequestLocationPermission = { requestLocationPermissions() }
                                 )
                             }
@@ -354,6 +381,8 @@ fun TripperSyncApp(
                                     onSetNightMode = viewModel::setNightDisplayMode,
                                     onSetAutoReconnect = viewModel::setAutoReconnectOnIgnition,
                                     onSetShowSpeedLimit = viewModel::setShowSpeedLimit,
+                                    onSetSpeedAlertEnabled = viewModel::setSpeedAlertEnabled,
+                                    onSetSpeedAlertToleranceKph = viewModel::setSpeedAlertToleranceKph,
                                     onSetShowCallOverlay = viewModel::setShowCallOverlay,
                                     onSetShowMusicControls = viewModel::setShowMusicControls,
                                     onSetExternalBridge = viewModel::setExternalBridgeEnabled,

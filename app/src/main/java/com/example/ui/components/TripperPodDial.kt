@@ -1,7 +1,13 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -64,10 +71,30 @@ import com.example.ui.theme.ChromeMid
 import com.example.ui.theme.CopperAmber
 import com.example.ui.theme.CrimsonBezelDark
 import com.example.ui.theme.CrimsonBezelLight
+import com.example.ui.theme.DesertDark
+import com.example.ui.theme.DesertLight
+import com.example.ui.theme.DesertMid
+import com.example.ui.theme.DesertOchre
 import com.example.ui.theme.GaugeIvory
+import com.example.ui.theme.HimalayanCyan
+import com.example.ui.theme.HimalayanDark
+import com.example.ui.theme.HimalayanLight
+import com.example.ui.theme.HimalayanMid
+import com.example.ui.theme.HunterDark
+import com.example.ui.theme.HunterLight
+import com.example.ui.theme.HunterMid
+import com.example.ui.theme.HunterNeon
+import com.example.ui.theme.InterceptorDark
+import com.example.ui.theme.InterceptorGold
+import com.example.ui.theme.InterceptorLight
+import com.example.ui.theme.InterceptorMid
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.PodMint
+import com.example.ui.theme.RacingCreamGold
+import com.example.ui.theme.RacingGreenDark
+import com.example.ui.theme.RacingGreenLight
+import com.example.ui.theme.RacingGreenMid
 import com.example.ui.theme.SignalCrimson
 import com.example.ui.theme.SteelDim
 import com.example.ui.theme.SteelMuted
@@ -94,10 +121,26 @@ fun TripperPodDial(
     etaDisplayMode: EtaDisplayMode,
     nightMode: NightDisplayMode,
     showSpeedLimit: Boolean,
+    speedAlertEnabled: Boolean = true,
+    speedAlertToleranceKph: Int = 3,
     modifier: Modifier = Modifier
 ) {
     val isStealthNight = nightMode == NightDisplayMode.STEALTH_NIGHT ||
         (displayState.podMode == PodMode.CLOCK && clockTheme == ClockTheme.STEALTH_NIGHT)
+
+    val isOverspeeding = showSpeedLimit && speedAlertEnabled &&
+        displayState.isExceedingSpeedLimit(speedAlertToleranceKph)
+
+    val pulseTransition = rememberInfiniteTransition(label = "overspeed_pulse")
+    val overspeedPulse by pulseTransition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 520, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "overspeed_alpha"
+    )
 
     val animatedProgress by animateFloatAsState(
         targetValue = if (displayState.podMode == PodMode.NAVIGATION && displayState.isNavigating) {
@@ -111,14 +154,33 @@ fun TripperPodDial(
         isStealthNight -> listOf(CrimsonBezelDark, Color(0xFF421916), Color(0xFF1A0A09), Color(0xFF421916), CrimsonBezelDark)
         dialTheme == PodDialTheme.HERITAGE_BRASS -> listOf(BrassLight, BrassMid, BrassDark, BrassMid, BrassLight)
         dialTheme == PodDialTheme.CLASSIC_OBSIDIAN -> listOf(ChromeLight, ChromeMid, ChromeDark, ChromeMid, ChromeLight)
-        else -> listOf(CrimsonBezelLight, SignalCrimson, CrimsonBezelDark, SignalCrimson, CrimsonBezelLight)
+        dialTheme == PodDialTheme.NIGHT_CRIMSON -> listOf(CrimsonBezelLight, SignalCrimson, CrimsonBezelDark, SignalCrimson, CrimsonBezelLight)
+        dialTheme == PodDialTheme.HIMALAYAN_SLATE -> listOf(HimalayanLight, HimalayanMid, HimalayanDark, HimalayanMid, HimalayanLight)
+        dialTheme == PodDialTheme.INTERCEPTOR_GOLD -> listOf(InterceptorLight, InterceptorMid, InterceptorDark, InterceptorMid, InterceptorLight)
+        dialTheme == PodDialTheme.HUNTER_NEON -> listOf(HunterLight, HunterMid, HunterDark, HunterMid, HunterLight)
+        dialTheme == PodDialTheme.DESERT_SAND -> listOf(DesertLight, DesertMid, DesertDark, DesertMid, DesertLight)
+        else -> listOf(RacingGreenLight, RacingGreenMid, RacingGreenDark, RacingGreenMid, RacingGreenLight)
+    }
+
+    val dialFaceCenterColor = when {
+        isStealthNight -> Color(0xFF12090A)
+        dialTheme == PodDialTheme.BRITISH_RACING -> Color(0xFF0E1B14)
+        dialTheme == PodDialTheme.HIMALAYAN_SLATE -> Color(0xFF101B24)
+        dialTheme == PodDialTheme.DESERT_SAND -> Color(0xFF1C1712)
+        else -> Color(0xFF151A23)
     }
 
     val accentColor = when {
+        isOverspeeding -> SignalCrimson
         displayState.isOffRoute || displayState.isRerouting -> SignalCrimson
         isStealthNight -> Color(0xFFD95B43)
         displayState.isArrived -> PodMint
         dialTheme == PodDialTheme.NIGHT_CRIMSON -> SignalCrimson
+        dialTheme == PodDialTheme.HIMALAYAN_SLATE -> HimalayanCyan
+        dialTheme == PodDialTheme.INTERCEPTOR_GOLD -> InterceptorGold
+        dialTheme == PodDialTheme.HUNTER_NEON -> HunterNeon
+        dialTheme == PodDialTheme.DESERT_SAND -> DesertOchre
+        dialTheme == PodDialTheme.BRITISH_RACING -> RacingCreamGold
         else -> CopperAmber
     }
 
@@ -145,11 +207,12 @@ fun TripperPodDial(
             val radius = size.minDimension / 2f
             val center = Offset(size.width / 2f, size.height / 2f)
 
-            // Ambient halo
+            // Ambient halo (pulses crimson when exceeding GPS speed limit)
+            val haloAlpha = if (isOverspeeding) 0.18f + 0.36f * overspeedPulse else if (isStealthNight) 0.10f else 0.18f
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        accentColor.copy(alpha = if (isStealthNight) 0.10f else 0.18f),
+                        (if (isOverspeeding) SignalCrimson else accentColor).copy(alpha = haloAlpha),
                         Color.Transparent
                     ),
                     center = center,
@@ -167,6 +230,16 @@ fun TripperPodDial(
                 center = center
             )
 
+            // Pulsing Overspeed Outer Warning Ring
+            if (isOverspeeding) {
+                drawCircle(
+                    color = SignalCrimson.copy(alpha = overspeedPulse),
+                    radius = housingRadius * 0.99f,
+                    center = center,
+                    style = Stroke(width = 4.5.dp.toPx())
+                )
+            }
+
             // Chamfer ring
             drawCircle(
                 color = Color(0xFF07090C),
@@ -178,11 +251,7 @@ fun TripperPodDial(
             val dialRadius = housingRadius * 0.87f
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = if (isStealthNight) {
-                        listOf(Color(0xFF12090A), Color(0xFF040507))
-                    } else {
-                        listOf(Color(0xFF151A23), Color(0xFF07090C))
-                    },
+                    colors = listOf(dialFaceCenterColor, Color(0xFF06080B)),
                     center = Offset(center.x, center.y - dialRadius * 0.2f),
                     radius = dialRadius * 1.2f
                 ),
@@ -208,9 +277,30 @@ fun TripperPodDial(
                             second = displayState.clockSecond,
                             accent = accentColor
                         )
+                        ClockTheme.CLASSIC_ROMAN -> drawClassicRomanClock(
+                            center = center,
+                            dialRadius = dialRadius,
+                            hour = displayState.clockHour,
+                            minute = displayState.clockMinute,
+                            second = displayState.clockSecond,
+                            accent = accentColor
+                        )
                         ClockTheme.MINIMALIST_AVIATOR -> drawAviatorIndexTicks(
                             center = center,
                             dialRadius = dialRadius,
+                            accent = accentColor
+                        )
+                        ClockTheme.TACHOMETER_SPORT -> drawTachometerSportRing(
+                            center = center,
+                            dialRadius = dialRadius,
+                            speedKph = displayState.speedMps * 3.6f,
+                            accent = accentColor
+                        )
+                        ClockTheme.TOURING_TELEMETRY -> drawTouringTelemetryRings(
+                            center = center,
+                            dialRadius = dialRadius,
+                            secondFraction = displayState.clockSecond / 60f,
+                            speedKph = displayState.speedMps * 3.6f,
                             accent = accentColor
                         )
                         ClockTheme.DIGITAL_CHRONO, ClockTheme.STEALTH_NIGHT -> drawStandardInstrumentTicks(
@@ -283,13 +373,15 @@ fun TripperPodDial(
         val limitKph = displayState.speedLimitKph
         if (showSpeedLimit && limitKph != null) {
             val displayLimit = if (useImperialUnits) (limitKph * 0.621371).roundToInt() else limitKph
-            val exceeding = displayState.isExceedingSpeedLimit()
+            val exceeding = displayState.isExceedingSpeedLimit(speedAlertToleranceKph)
+            val badgeScale = if (exceeding && speedAlertEnabled) 1f + 0.08f * overspeedPulse else 1f
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .offset(x = (-8).dp, y = (-8).dp)
-                    .size(54.dp)
+                    .scale(badgeScale)
+                    .size(56.dp)
                     .clip(CircleShape)
                     .background(if (exceeding) SignalCrimson else Color(0xFFF6F4EE))
                     .border(
@@ -624,6 +716,152 @@ private fun ClockDialOverlay(
                 )
             }
         }
+        ClockTheme.CLASSIC_ROMAN -> {
+            Box(modifier = Modifier.fillMaxSize(0.76f)) {
+                Text(
+                    text = "XII",
+                    fontFamily = BarlowCondensedFamily,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accentColor,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp)
+                )
+                Text(
+                    text = "VI",
+                    fontFamily = BarlowCondensedFamily,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accentColor,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp)
+                )
+                Text(
+                    text = "IX",
+                    fontFamily = BarlowCondensedFamily,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = SteelMuted,
+                    modifier = Modifier.align(Alignment.CenterStart).padding(start = 8.dp)
+                )
+                Text(
+                    text = "III",
+                    fontFamily = BarlowCondensedFamily,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = SteelMuted,
+                    modifier = Modifier.align(Alignment.CenterEnd).padding(end = 8.dp)
+                )
+                Text(
+                    text = displayState.dateLabel.uppercase(),
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 9.sp,
+                    color = SteelDim,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 32.dp)
+                )
+            }
+        }
+        ClockTheme.TACHOMETER_SPORT -> {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.fillMaxSize(0.74f)
+            ) {
+                Text(
+                    text = "SPORT TACH",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 9.sp,
+                    letterSpacing = 1.8.sp,
+                    color = accentColor
+                )
+                Text(
+                    text = speedStr,
+                    fontFamily = BarlowCondensedFamily,
+                    fontSize = 62.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = GaugeIvory,
+                    lineHeight = 58.sp
+                )
+                Text(
+                    text = speedUnit,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accentColor
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = displayState.clockTimeText,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = SteelMuted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xFF191E27))
+                        .padding(horizontal = 10.dp, vertical = 3.dp)
+                )
+            }
+        }
+        ClockTheme.TOURING_TELEMETRY -> {
+            val tripDistStr = NavigationRepository.formatTotalDistance(
+                displayState.liveTripDistanceMeters,
+                useImperialUnits
+            )
+            val tripMins = (displayState.liveTripDurationSeconds / 60L).toInt()
+            val tripTimeStr = if (tripMins >= 60) "${tripMins / 60}h ${tripMins % 60}m" else "${tripMins}m"
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.fillMaxSize(0.74f)
+            ) {
+                Text(
+                    text = if (isBleConnected) "TOURING · BLE" else "TOURING HUD",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 9.sp,
+                    letterSpacing = 1.6.sp,
+                    color = if (isBleConnected) PodMint else accentColor
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = displayState.clockTimeText,
+                    fontFamily = BarlowCondensedFamily,
+                    fontSize = 46.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = GaugeIvory,
+                    lineHeight = 46.sp
+                )
+                Text(
+                    text = "$speedStr $speedUnit · ${displayState.compassCardinal}",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accentColor
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xFF191E27))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "TRIP $tripDistStr",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = GaugeIvory
+                    )
+                    Text("·", color = SteelDim, fontSize = 9.sp)
+                    Text(
+                        text = tripTimeStr,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.sp,
+                        color = SteelMuted
+                    )
+                }
+            }
+        }
         ClockTheme.DIGITAL_CHRONO, ClockTheme.STEALTH_NIGHT -> {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -791,6 +1029,149 @@ private fun DrawScope.drawHeritageAnalogClock(
     }
     drawCircle(color = accent, radius = 6.dp.toPx(), center = center)
     drawCircle(color = ObsidianBg, radius = 2.5.dp.toPx(), center = center)
+}
+
+private fun DrawScope.drawClassicRomanClock(
+    center: Offset,
+    dialRadius: Float,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    accent: Color
+) {
+    // Classic railway minute chapter ring
+    drawCircle(
+        color = accent.copy(alpha = 0.25f),
+        radius = dialRadius * 0.94f,
+        center = center,
+        style = Stroke(width = 1.5.dp.toPx())
+    )
+    drawCircle(
+        color = SteelDim.copy(alpha = 0.3f),
+        radius = dialRadius * 0.87f,
+        center = center,
+        style = Stroke(width = 1.dp.toPx())
+    )
+    for (i in 0 until 12) {
+        if (i % 3 == 0) continue // Roman numerals drawn at 12/3/6/9
+        val angleRad = (i * 30.0 - 90.0) * PI / 180.0
+        val inner = dialRadius * 0.80f
+        val outer = dialRadius * 0.91f
+        drawLine(
+            color = accent.copy(alpha = 0.72f),
+            start = Offset(center.x + (inner * cos(angleRad)).toFloat(), center.y + (inner * sin(angleRad)).toFloat()),
+            end = Offset(center.x + (outer * cos(angleRad)).toFloat(), center.y + (outer * sin(angleRad)).toFloat()),
+            strokeWidth = 3.2f,
+            cap = StrokeCap.Round
+        )
+    }
+
+    val hourAngle = ((hour % 12) + minute / 60f) * 30f
+    val minAngle = (minute + second / 60f) * 6f
+    val secAngle = second * 6f
+
+    rotate(hourAngle, pivot = center) {
+        drawLine(
+            color = GaugeIvory,
+            start = Offset(center.x, center.y + dialRadius * 0.10f),
+            end = Offset(center.x, center.y - dialRadius * 0.44f),
+            strokeWidth = 5.5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+    rotate(minAngle, pivot = center) {
+        drawLine(
+            color = accent,
+            start = Offset(center.x, center.y + dialRadius * 0.14f),
+            end = Offset(center.x, center.y - dialRadius * 0.64f),
+            strokeWidth = 3.2.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+    rotate(secAngle, pivot = center) {
+        drawLine(
+            color = SignalCrimson,
+            start = Offset(center.x, center.y + dialRadius * 0.18f),
+            end = Offset(center.x, center.y - dialRadius * 0.72f),
+            strokeWidth = 1.5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+    drawCircle(color = accent, radius = 5.5.dp.toPx(), center = center)
+    drawCircle(color = ObsidianBg, radius = 2.dp.toPx(), center = center)
+}
+
+private fun DrawScope.drawTachometerSportRing(
+    center: Offset,
+    dialRadius: Float,
+    speedKph: Float,
+    accent: Color
+) {
+    val totalSegments = 24
+    val startDeg = 135.0
+    val sweepTotal = 270.0
+    val activeSegments = ((speedKph.coerceIn(0f, 160f) / 160f) * totalSegments).roundToInt()
+
+    for (i in 0 until totalSegments) {
+        val deg = startDeg + (i.toDouble() / (totalSegments - 1)) * sweepTotal
+        val rad = deg * PI / 180.0
+        val inner = dialRadius * 0.80f
+        val outer = dialRadius * 0.94f
+        val isRedline = i >= totalSegments - 4
+        val color = when {
+            i < activeSegments && isRedline -> SignalCrimson
+            i < activeSegments -> accent
+            isRedline -> SignalCrimson.copy(alpha = 0.28f)
+            else -> SteelDim.copy(alpha = 0.26f)
+        }
+        drawLine(
+            color = color,
+            start = Offset(center.x + (inner * cos(rad)).toFloat(), center.y + (inner * sin(rad)).toFloat()),
+            end = Offset(center.x + (outer * cos(rad)).toFloat(), center.y + (outer * sin(rad)).toFloat()),
+            strokeWidth = 4.5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+private fun DrawScope.drawTouringTelemetryRings(
+    center: Offset,
+    dialRadius: Float,
+    secondFraction: Float,
+    speedKph: Float,
+    accent: Color
+) {
+    val outerR = dialRadius * 0.94f
+    val innerR = dialRadius * 0.84f
+    // Upper speed gauge arc
+    drawArc(
+        color = SteelDim.copy(alpha = 0.22f),
+        startAngle = 160f,
+        sweepAngle = 220f,
+        useCenter = false,
+        topLeft = Offset(center.x - outerR, center.y - outerR),
+        size = Size(outerR * 2, outerR * 2),
+        style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
+    )
+    drawArc(
+        color = accent,
+        startAngle = 160f,
+        sweepAngle = 220f * (speedKph.coerceIn(0f, 140f) / 140f).coerceAtLeast(0.04f),
+        useCenter = false,
+        topLeft = Offset(center.x - outerR, center.y - outerR),
+        size = Size(outerR * 2, outerR * 2),
+        style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
+    )
+    // Lower seconds heartbeat arc
+    drawArc(
+        color = PodMint.copy(alpha = 0.65f),
+        startAngle = 35f,
+        sweepAngle = 110f * secondFraction.coerceAtLeast(0.05f),
+        useCenter = false,
+        topLeft = Offset(center.x - innerR, center.y - innerR),
+        size = Size(innerR * 2, innerR * 2),
+        style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+    )
 }
 
 private fun DrawScope.drawCompassRoseDial(

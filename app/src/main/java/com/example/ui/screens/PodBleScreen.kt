@@ -55,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +103,8 @@ fun PodBleScreen(
     onSetNightMode: (NightDisplayMode) -> Unit,
     onSetAutoReconnect: (Boolean) -> Unit,
     onSetShowSpeedLimit: (Boolean) -> Unit,
+    onSetSpeedAlertEnabled: (Boolean) -> Unit,
+    onSetSpeedAlertToleranceKph: (Int) -> Unit,
     onSetShowCallOverlay: (Boolean) -> Unit,
     onSetShowMusicControls: (Boolean) -> Unit,
     onSetExternalBridge: (Boolean) -> Unit,
@@ -391,14 +394,26 @@ fun PodBleScreen(
                             onSelect = onSetClockTheme
                         )
 
-                        // Pod Bezel Finish
+                        // Pod Bezel Finish (8 Custom Themes with Color Swatches)
                         ChipGroupSection(
-                            label = "TRIPPER BEZEL FINISH",
+                            label = "TRIPPER POD CUSTOM BEZEL THEMES (${PodDialTheme.entries.size})",
                             entries = PodDialTheme.entries,
                             selected = preferences.dialTheme,
                             titleOf = { it.displayName },
+                            swatchColorOf = { Color(it.previewHex) },
                             onSelect = onSetDialTheme
                         )
+
+                        // Speed Limit Overspeed Tolerance Buffer
+                        if (preferences.showSpeedLimit && preferences.speedAlertEnabled) {
+                            ChipGroupSection(
+                                label = "SPEED ALERT BUFFER TOLERANCE",
+                                entries = listOf(0, 3, 5, 10),
+                                selected = preferences.speedAlertToleranceKph,
+                                titleOf = { if (it == 0) "Exact Limit" else "+$it km/h" },
+                                onSelect = onSetSpeedAlertToleranceKph
+                            )
+                        }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
@@ -410,9 +425,15 @@ fun PodBleScreen(
                         )
                         SettingSwitchRow(
                             title = "Show Road Speed Limit",
-                            subtitle = "Live OSM posted speed limit badge + overspeed alert",
+                            subtitle = "Live OSM posted speed limit badge on the Pod rim",
                             checked = preferences.showSpeedLimit,
                             onCheckedChange = onSetShowSpeedLimit
+                        )
+                        SettingSwitchRow(
+                            title = "Visual Overspeed Alert & Notification",
+                            subtitle = "Pulsing Pod halo, Cockpit warning banner & heads-up alert when exceeding GPS speed limit",
+                            checked = preferences.speedAlertEnabled,
+                            onCheckedChange = onSetSpeedAlertEnabled
                         )
                         SettingSwitchRow(
                             title = "Imperial Units (mi / mph)",
@@ -758,6 +779,7 @@ private fun <T> ChipGroupSection(
     entries: List<T>,
     selected: T,
     titleOf: (T) -> String,
+    swatchColorOf: ((T) -> Color)? = null,
     onSelect: (T) -> Unit
 ) {
     Column {
@@ -776,9 +798,20 @@ private fun <T> ChipGroupSection(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             entries.forEach { entry ->
+                val swatch = swatchColorOf?.invoke(entry)
                 FilterChip(
                     selected = entry == selected,
                     onClick = { onSelect(entry) },
+                    leadingIcon = if (swatch != null) {
+                        {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(swatch)
+                            )
+                        }
+                    } else null,
                     label = { Text(titleOf(entry), style = MaterialTheme.typography.labelMedium) }
                 )
             }

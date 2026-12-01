@@ -37,6 +37,32 @@ val ChromeDark = Color(0xFF2B313B)
 val CrimsonBezelLight = Color(0xFFE06D64)
 val CrimsonBezelDark = Color(0xFF5A1D19)
 
+// Extended Custom Tripper Pod Bezel & Accent Palettes
+val HimalayanLight = Color(0xFF9AD9EB)
+val HimalayanMid = Color(0xFF428EA8)
+val HimalayanDark = Color(0xFF1A3947)
+val HimalayanCyan = Color(0xFF4FD1E8)
+
+val InterceptorLight = Color(0xFFFFE082)
+val InterceptorMid = Color(0xFFC9972B)
+val InterceptorDark = Color(0xFF523908)
+val InterceptorGold = Color(0xFFF7C948)
+
+val HunterLight = Color(0xFF545E6E)
+val HunterMid = Color(0xFF2B323D)
+val HunterDark = Color(0xFF12161C)
+val HunterNeon = Color(0xFF6EEB83)
+
+val DesertLight = Color(0xFFE2BE96)
+val DesertMid = Color(0xFF9C7248)
+val DesertDark = Color(0xFF4A331C)
+val DesertOchre = Color(0xFFE6A15C)
+
+val RacingGreenLight = Color(0xFF498562)
+val RacingGreenMid = Color(0xFF1D4F35)
+val RacingGreenDark = Color(0xFF0A2416)
+val RacingCreamGold = Color(0xFFD8B86A)
+
 // High-Contrast Daylight Theme (optional light palette)
 val DaylightBg = Color(0xFFF4F1EA)
 val DaylightSurface = Color(0xFFFFFFFF)

@@ -14,6 +14,7 @@ import com.example.data.routing.NavigationRepository
 import com.example.data.routing.SpeedLimitRepository
 import com.example.data.sensors.CompassSensorManager
 import com.example.domain.model.ActiveRoute
+import com.example.domain.model.ActiveTripRecorderState
 import com.example.domain.model.BleConnectionState
 import com.example.domain.model.ClockTheme
 import com.example.domain.model.CompassTelemetry
@@ -32,6 +33,7 @@ import com.example.domain.model.PodDisplayState
 import com.example.domain.model.PodMode
 import com.example.domain.model.SavedDestination
 import com.example.domain.model.SpeedLimitInfo
+import com.example.domain.model.TripHistoryRecord
 import com.example.domain.model.TripperPreferences
 import com.example.service.TripperSyncService
 import kotlinx.coroutines.Job
@@ -48,7 +50,9 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 data class NavigationPlannerState(
@@ -93,8 +97,20 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         initialValue = TripperPreferences()
     )
 
+    val tripHistory: StateFlow<List<TripHistoryRecord>> = prefsRepo.tripHistoryFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = emptyList()
+    )
+
     private val _activeRoute = MutableStateFlow<ActiveRoute?>(null)
     val activeRoute: StateFlow<ActiveRoute?> = _activeRoute.asStateFlow()
+
+    private val _activeTripRecorder = MutableStateFlow(ActiveTripRecorderState())
+    val activeTripRecorder: StateFlow<ActiveTripRecorderState> = _activeTripRecorder.asStateFlow()
+
+    private val _isSpeedAlertDismissed = MutableStateFlow(false)
+    val isSpeedAlertDismissed: StateFlow<Boolean> = _isSpeedAlertDismissed.asStateFlow()
 
     private val _speedLimitInfo = MutableStateFlow(SpeedLimitInfo())
     val speedLimitInfo: StateFlow<SpeedLimitInfo> = _speedLimitInfo.asStateFlow()
@@ -123,6 +139,10 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private var lastBleCompassSyncMs: Long = 0L
     private var lastCompassSyncedAzimuth: Float = -999f
     private var lastSyncedClockMinute: Int = -1
+    private var lastRecordedTripPoint: GeoPoint? = null
+    private var lastRecordedTripFixTimeMs: Long = 0L
+    private var wasExceedingSpeedLimit: Boolean = false
+    private var lastSpeedAlertNotificationMs: Long = 0L
     private var searchJob: Job? = null
     private var originSearchJob: Job? = null
 
@@ -132,6 +152,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         private const val REROUTE_COOLDOWN_MS = 18_000L
         private const val BLE_SYNC_MIN_INTERVAL_MS = 1_000L
         private const val BLE_COMPASS_MIN_INTERVAL_MS = 600L
+        private const val SPEED_ALERT_NOTIFY_COOLDOWN_MS = 15_000L
     }
 
     init {
@@ -210,8 +231,19 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                     viewModelScope.launch {
                         val limitInfo = speedLimitRepo.fetchSpeedLimitIfNeeded(pt)
                         _speedLimitInfo.value = limitInfo
-                        _podDisplay.update { it.copy(speedLimitKph = limitInfo.limitKph) }
+                        _podDisplay.update {
+                            it.copy(
+                                speedLimitKph = limitInfo.limitKph,
+                                speedLimitRoadName = limitInfo.roadName
+                            )
+                        }
+                        evaluateOverspeedAlert(fix.speedMps, limitInfo.limitKph, limitInfo.roadName)
                     }
+                }
+
+                // Accumulate live GPS distance & peak speed for active trip history recorder
+                if (pt != null && _activeTripRecorder.value.isRecording) {
+                    recordTripGpsSample(pt, fix)
                 }
 
                 val route = _activeRoute.value
@@ -220,15 +252,109 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                         it.copy(
                             speedMps = fix.speedMps,
                             bearingDegrees = fix.bearingDegrees,
-                            isOfflineMode = !_isDeviceOnline.value
+                            isOfflineMode = !_isDeviceOnline.value,
+                            liveTripDistanceMeters = _activeTripRecorder.value.distanceMeters,
+                            liveTripDurationSeconds = _activeTripRecorder.value.elapsedSeconds
                         )
                     }
+                    evaluateOverspeedAlert(
+                        fix.speedMps,
+                        _speedLimitInfo.value.limitKph,
+                        _speedLimitInfo.value.roadName
+                    )
                     return@collect
                 }
                 if (pt != null) {
                     processLiveGpsOnRoute(route, fix)
                 }
+                evaluateOverspeedAlert(
+                    fix.speedMps,
+                    _speedLimitInfo.value.limitKph,
+                    _speedLimitInfo.value.roadName
+                )
             }
+        }
+    }
+
+    private fun evaluateOverspeedAlert(speedMps: Float, limitKph: Int?, roadName: String) {
+        val prefs = preferences.value
+        if (!prefs.showSpeedLimit || !prefs.speedAlertEnabled || limitKph == null) {
+            if (wasExceedingSpeedLimit) {
+                wasExceedingSpeedLimit = false
+                _isSpeedAlertDismissed.value = false
+                TripperSyncService.clearSpeedLimitAlertNotification(appContext)
+            }
+            return
+        }
+
+        val currentKph = speedMps * 3.6f
+        val exceeding = currentKph > (limitKph + prefs.speedAlertToleranceKph.coerceAtLeast(0))
+
+        if (exceeding) {
+            val now = System.currentTimeMillis()
+            if (!wasExceedingSpeedLimit) {
+                wasExceedingSpeedLimit = true
+                _isSpeedAlertDismissed.value = false
+                if (_activeTripRecorder.value.isRecording) {
+                    _activeTripRecorder.update { it.copy(overspeedAlerts = it.overspeedAlerts + 1) }
+                }
+                // Immediately push updated nav frame with overspeed bit set to Tripper Pod
+                if (_podDisplay.value.isNavigating) {
+                    pushNavigationFrameThrottled(force = true)
+                }
+            }
+            if (now - lastSpeedAlertNotificationMs >= SPEED_ALERT_NOTIFY_COOLDOWN_MS) {
+                lastSpeedAlertNotificationMs = now
+                val (speedStr, speedUnit) = NavigationRepository.formatSpeed(speedMps, prefs.useImperialUnits)
+                val limitDisplay = if (prefs.useImperialUnits) {
+                    "${(limitKph * 0.621371).roundToInt()} mph"
+                } else {
+                    "$limitKph km/h"
+                }
+                val roadLabel = roadName.ifBlank { _podDisplay.value.roadName }
+                TripperSyncService.showSpeedLimitAlertNotification(
+                    context = appContext,
+                    currentSpeedText = "$speedStr $speedUnit",
+                    limitText = limitDisplay,
+                    roadName = roadLabel
+                )
+            }
+        } else if (wasExceedingSpeedLimit) {
+            wasExceedingSpeedLimit = false
+            _isSpeedAlertDismissed.value = false
+            TripperSyncService.clearSpeedLimitAlertNotification(appContext)
+            if (_podDisplay.value.isNavigating) {
+                pushNavigationFrameThrottled(force = true)
+            }
+        }
+    }
+
+    private fun recordTripGpsSample(point: GeoPoint, fix: GpsFix) {
+        val prev = lastRecordedTripPoint
+        val nowMs = if (fix.timestampMs > 0L) fix.timestampMs else System.currentTimeMillis()
+        var addedMeters = 0.0
+        if (prev != null) {
+            val segMeters = NavigationRepository.haversineMeters(prev, point)
+            val dtSec = ((nowMs - lastRecordedTripFixTimeMs).coerceAtLeast(500L)) / 1000.0
+            val impliedMps = segMeters / dtSec
+            // Reject stationary GPS jitter (< 4m) and impossible teleport spikes (> 90 m/s / 324 km/h)
+            if (segMeters >= 4.0 && segMeters <= 800.0 && impliedMps <= 90.0) {
+                addedMeters = segMeters
+                lastRecordedTripPoint = point
+                lastRecordedTripFixTimeMs = nowMs
+            }
+        } else {
+            lastRecordedTripPoint = point
+            lastRecordedTripFixTimeMs = nowMs
+        }
+
+        val currentKph = (fix.speedMps * 3.6f).coerceIn(0f, 300f)
+        _activeTripRecorder.update { rec ->
+            if (!rec.isRecording) rec
+            else rec.copy(
+                distanceMeters = rec.distanceMeters + addedMeters,
+                maxSpeedKph = max(rec.maxSpeedKph, currentKph)
+            )
         }
     }
 
@@ -256,6 +382,15 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 if (_activeRoute.value != null) return@collect
 
                 if (ext != null) {
+                    if (!_activeTripRecorder.value.isRecording) {
+                        beginTripRecording(
+                            title = "${ext.source.displayName} Ride",
+                            originName = "Current GPS",
+                            destinationName = ext.roadName.ifBlank { ext.source.displayName },
+                            sourceLabel = ext.source.displayName,
+                            isManualFreeRide = false
+                        )
+                    }
                     val arrivalStr = computeArrivalClockString(ext.etaMinutes)
                     _podDisplay.update {
                         it.copy(
@@ -277,7 +412,8 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                             remainingDistanceMeters = ext.remainingDistanceMeters,
                             etaMinutes = ext.etaMinutes,
                             arrivalTimeText = arrivalStr,
-                            speedLimitKph = _speedLimitInfo.value.limitKph
+                            speedLimitKph = _speedLimitInfo.value.limitKph,
+                            speedLimitRoadName = _speedLimitInfo.value.roadName
                         )
                     }
                     pushNavigationFrameThrottled(force = true)
@@ -288,6 +424,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                         subtitle = "${ext.roadName} · $podTag"
                     )
                 } else if (_podDisplay.value.navSource != ExternalNavSource.BUILT_IN) {
+                    if (_activeTripRecorder.value.isRecording && !_activeTripRecorder.value.isManualFreeRide) {
+                        finishAndPersistActiveTrip(fallbackDistanceMeters = 0.0, notifyUser = false)
+                    }
                     TripperSyncService.stop(appContext)
                     _podDisplay.value = buildIdleDisplayState(selectedIdleMode)
                     if (bleState.value.isConnected) {
@@ -328,6 +467,12 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 val clockText = String.format(Locale.getDefault(), "%02d:%02d", hour, minute)
                 val dateLabel = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(cal.time)
 
+                if (_activeTripRecorder.value.isRecording) {
+                    val elapsed = ((System.currentTimeMillis() - _activeTripRecorder.value.startedAtMs) / 1000L)
+                        .coerceAtLeast(0L)
+                    _activeTripRecorder.update { it.copy(elapsedSeconds = elapsed) }
+                }
+
                 _podDisplay.update {
                     it.copy(
                         clockTimeText = clockText,
@@ -335,7 +480,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                         clockMinute = minute,
                         clockSecond = second,
                         dateLabel = dateLabel,
-                        arrivalTimeText = if (it.isNavigating) computeArrivalClockString(it.etaMinutes) else "--:--"
+                        arrivalTimeText = if (it.isNavigating) computeArrivalClockString(it.etaMinutes) else "--:--",
+                        liveTripDistanceMeters = _activeTripRecorder.value.distanceMeters,
+                        liveTripDurationSeconds = _activeTripRecorder.value.elapsedSeconds
                     )
                 }
 
@@ -676,6 +823,13 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 _planner.update { it.copy(plannedRoute = cached, routeError = null) }
                 _activeRoute.value = cached
                 currentStepIndex = if (cached.steps.size > 1 && cached.steps[0].distanceMeters < 15.0) 1 else 0
+                beginTripRecording(
+                    title = "${cached.originName} → ${cached.destinationName}",
+                    originName = cached.originName,
+                    destinationName = cached.destinationName,
+                    sourceLabel = "Offline Route",
+                    isManualFreeRide = false
+                )
                 if (locationTracker.hasLocationPermission()) {
                     locationTracker.startTracking(highFrequency = true)
                 }
@@ -709,7 +863,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         _planner.update { it.copy(plannedRoute = null, selectedDestination = null, routeError = null) }
     }
 
-    // --- Active Turn-by-Turn Ride Navigation ---
+    // --- Active Turn-by-Turn Ride Navigation & Trip History Recording ---
 
     fun startRideFromPlannedRoute(): Boolean {
         val route = _planner.value.plannedRoute ?: return false
@@ -717,6 +871,13 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
         _activeRoute.value = route
         currentStepIndex = if (route.steps.size > 1 && route.steps[0].distanceMeters < 15.0) 1 else 0
+        beginTripRecording(
+            title = "${route.originName} → ${route.destinationName}",
+            originName = route.originName,
+            destinationName = route.destinationName,
+            sourceLabel = if (route.isOfflineCached) "Offline Route" else "Built-In GPS",
+            isManualFreeRide = false
+        )
 
         if (locationTracker.hasLocationPermission()) {
             locationTracker.startTracking(highFrequency = true)
@@ -726,11 +887,22 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopRideNavigation() {
+        val completedRoute = _activeRoute.value
+        val coveredOnRoute = if (completedRoute != null) {
+            (completedRoute.totalDistanceMeters - _podDisplay.value.remainingDistanceMeters).coerceAtLeast(0.0)
+        } else {
+            0.0
+        }
+        if (_activeTripRecorder.value.isRecording && !_activeTripRecorder.value.isManualFreeRide) {
+            finishAndPersistActiveTrip(fallbackDistanceMeters = coveredOnRoute, notifyUser = true)
+        }
+
         _activeRoute.value = null
         currentStepIndex = 0
         TripperSyncService.stop(appContext)
+        TripperSyncService.clearSpeedLimitAlertNotification(appContext)
         if (locationTracker.hasLocationPermission()) {
-            locationTracker.startTracking(highFrequency = false)
+            locationTracker.startTracking(highFrequency = _activeTripRecorder.value.isRecording)
         }
         _podDisplay.value = buildIdleDisplayState(selectedIdleMode)
         if (bleState.value.isConnected) {
@@ -740,6 +912,130 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             } else if (preferences.value.syncClockWhenIdle) {
                 syncClockNow(silent = true)
             }
+        }
+    }
+
+    fun startManualTripRecording() {
+        if (_activeTripRecorder.value.isRecording) {
+            postNotice("Trip recording is already active")
+            return
+        }
+        val dateStamp = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date())
+        beginTripRecording(
+            title = "Free Ride · $dateStamp",
+            originName = "Current GPS",
+            destinationName = "Open Road",
+            sourceLabel = "Free Ride",
+            isManualFreeRide = true
+        )
+        if (locationTracker.hasLocationPermission()) {
+            locationTracker.startTracking(highFrequency = true)
+        }
+        postNotice("Trip recorder started — tracking GPS distance & time")
+    }
+
+    fun stopAndSaveActiveTrip() {
+        if (!_activeTripRecorder.value.isRecording) return
+        val wasNavTrip = !_activeTripRecorder.value.isManualFreeRide
+        finishAndPersistActiveTrip(fallbackDistanceMeters = 0.0, notifyUser = true)
+        if (!wasNavTrip && _activeRoute.value == null && locationTracker.hasLocationPermission()) {
+            locationTracker.startTracking(highFrequency = false)
+        }
+    }
+
+    fun deleteTripRecord(id: String) {
+        viewModelScope.launch {
+            prefsRepo.deleteTripHistoryRecord(id)
+            postNotice("Trip removed from history")
+        }
+    }
+
+    fun clearAllTripHistory() {
+        viewModelScope.launch {
+            prefsRepo.clearTripHistory()
+            postNotice("Trip history cleared")
+        }
+    }
+
+    private fun beginTripRecording(
+        title: String,
+        originName: String,
+        destinationName: String,
+        sourceLabel: String,
+        isManualFreeRide: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        lastRecordedTripPoint = gpsFix.value.point
+        lastRecordedTripFixTimeMs = now
+        _activeTripRecorder.value = ActiveTripRecorderState(
+            isRecording = true,
+            isManualFreeRide = isManualFreeRide,
+            title = title,
+            originName = originName,
+            destinationName = destinationName,
+            sourceLabel = sourceLabel,
+            startedAtMs = now,
+            elapsedSeconds = 0L,
+            distanceMeters = 0.0,
+            maxSpeedKph = (gpsFix.value.speedMps * 3.6f).coerceIn(0f, 300f),
+            overspeedAlerts = 0
+        )
+    }
+
+    private fun finishAndPersistActiveTrip(fallbackDistanceMeters: Double, notifyUser: Boolean) {
+        val rec = _activeTripRecorder.value
+        if (!rec.isRecording) return
+        val endedAt = System.currentTimeMillis()
+        val durationSec = ((endedAt - rec.startedAtMs) / 1000L).coerceAtLeast(1L)
+        val totalDistance = max(rec.distanceMeters, fallbackDistanceMeters)
+        val avgKph = if (durationSec > 0L) {
+            ((totalDistance / 1000.0) / (durationSec / 3600.0)).toFloat().coerceIn(0f, 300f)
+        } else {
+            0f
+        }
+
+        _activeTripRecorder.value = ActiveTripRecorderState()
+        lastRecordedTripPoint = null
+        lastRecordedTripFixTimeMs = 0L
+
+        // Save any trip with meaningful elapsed time or distance (or manual free rides)
+        if (durationSec >= 5L || totalDistance >= 15.0 || rec.isManualFreeRide) {
+            val record = TripHistoryRecord(
+                id = UUID.randomUUID().toString(),
+                title = rec.title.ifBlank { "${rec.originName} → ${rec.destinationName}" },
+                originName = rec.originName,
+                destinationName = rec.destinationName,
+                startedAtMs = rec.startedAtMs,
+                endedAtMs = endedAt,
+                durationSeconds = durationSec,
+                distanceMeters = totalDistance,
+                avgSpeedKph = avgKph,
+                maxSpeedKph = max(rec.maxSpeedKph, avgKph),
+                overspeedAlerts = rec.overspeedAlerts,
+                sourceLabel = rec.sourceLabel
+            )
+            viewModelScope.launch {
+                prefsRepo.addTripHistoryRecord(record)
+            }
+            if (notifyUser) {
+                val distLabel = NavigationRepository.formatTotalDistance(
+                    totalDistance,
+                    preferences.value.useImperialUnits
+                )
+                val durLabel = formatTripDuration(durationSec)
+                postNotice("Trip saved · $distLabel · $durLabel")
+            }
+        }
+    }
+
+    private fun formatTripDuration(seconds: Long): String {
+        val hrs = seconds / 3600
+        val mins = (seconds % 3600) / 60
+        val secs = seconds % 60
+        return when {
+            hrs > 0 -> "${hrs}h ${mins}m"
+            mins > 0 -> "${mins}m ${secs}s"
+            else -> "${secs}s"
         }
     }
 
@@ -800,6 +1096,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
         val distToDest = NavigationRepository.haversineMeters(pos, route.destinationPoint)
         if (idx == steps.lastIndex && distToDest <= STEP_ADVANCE_RADIUS_M) {
+            if (_activeTripRecorder.value.isRecording && !_activeTripRecorder.value.isManualFreeRide) {
+                finishAndPersistActiveTrip(fallbackDistanceMeters = route.totalDistanceMeters, notifyUser = true)
+            }
             _podDisplay.update {
                 it.copy(
                     podMode = PodMode.NAVIGATION,
@@ -908,6 +1207,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             arrivalTimeText = computeArrivalClockString(etaMin),
             speedMps = fix.speedMps,
             speedLimitKph = _speedLimitInfo.value.limitKph,
+            speedLimitRoadName = _speedLimitInfo.value.roadName,
             bearingDegrees = fix.bearingDegrees,
             compassAzimuthDegrees = compass.azimuthDegrees,
             compassCardinal = compass.cardinal,
@@ -917,7 +1217,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             clockSecond = cal.get(Calendar.SECOND),
             dateLabel = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(cal.time),
             currentStepIndex = safeIdx,
-            totalSteps = steps.size
+            totalSteps = steps.size,
+            liveTripDistanceMeters = _activeTripRecorder.value.distanceMeters,
+            liveTripDurationSeconds = _activeTripRecorder.value.elapsedSeconds
         )
         _podDisplay.value = updated
 
@@ -983,6 +1285,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             instruction = if (mode == PodMode.COMPASS) "Compass Direction Mode" else "Ready to Ride",
             speedMps = fix.speedMps,
             speedLimitKph = _speedLimitInfo.value.limitKph,
+            speedLimitRoadName = _speedLimitInfo.value.roadName,
             bearingDegrees = fix.bearingDegrees,
             compassAzimuthDegrees = compass.azimuthDegrees,
             compassCardinal = compass.cardinal,
@@ -990,7 +1293,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             clockHour = cal.get(Calendar.HOUR_OF_DAY),
             clockMinute = cal.get(Calendar.MINUTE),
             clockSecond = cal.get(Calendar.SECOND),
-            dateLabel = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(cal.time)
+            dateLabel = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(cal.time),
+            liveTripDistanceMeters = _activeTripRecorder.value.distanceMeters,
+            liveTripDurationSeconds = _activeTripRecorder.value.elapsedSeconds
         )
     }
 
@@ -1051,6 +1356,24 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     fun setShowSpeedLimit(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setShowSpeedLimit(enabled) }
+    }
+
+    fun setSpeedAlertEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setSpeedAlertEnabled(enabled)
+            if (!enabled) {
+                TripperSyncService.clearSpeedLimitAlertNotification(appContext)
+            }
+        }
+    }
+
+    fun setSpeedAlertToleranceKph(toleranceKph: Int) {
+        viewModelScope.launch { prefsRepo.setSpeedAlertToleranceKph(toleranceKph) }
+    }
+
+    fun dismissCurrentSpeedAlert() {
+        _isSpeedAlertDismissed.value = true
+        TripperSyncService.clearSpeedLimitAlertNotification(appContext)
     }
 
     fun setShowCallOverlay(enabled: Boolean) {

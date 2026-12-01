@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.ActiveRoute
@@ -16,6 +17,7 @@ import com.example.domain.model.NightDisplayMode
 import com.example.domain.model.PodDialTheme
 import com.example.domain.model.RouteStep
 import com.example.domain.model.SavedDestination
+import com.example.domain.model.TripHistoryRecord
 import com.example.domain.model.TripperPreferences
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
@@ -55,10 +57,32 @@ data class CachedStepPayload(
     val lon: Double
 )
 
+@JsonClass(generateAdapter = true)
+data class TripHistoryItemPayload(
+    val id: String,
+    val title: String,
+    val originName: String,
+    val destinationName: String,
+    val startedAtMs: Long,
+    val endedAtMs: Long,
+    val durationSeconds: Long,
+    val distanceMeters: Double,
+    val avgSpeedKph: Float,
+    val maxSpeedKph: Float,
+    val overspeedAlerts: Int = 0,
+    val sourceLabel: String = "Built-In GPS"
+)
+
+@JsonClass(generateAdapter = true)
+data class TripHistoryListPayload(
+    val trips: List<TripHistoryItemPayload> = emptyList()
+)
+
 class PreferencesRepository(private val appContext: Context) {
 
     private val moshi = Moshi.Builder().build()
     private val cachedRouteAdapter = moshi.adapter(CachedRoutePayload::class.java)
+    private val tripHistoryAdapter = moshi.adapter(TripHistoryListPayload::class.java)
 
     private object Keys {
         val USE_IMPERIAL = booleanPreferencesKey("use_imperial_units")
@@ -68,6 +92,8 @@ class PreferencesRepository(private val appContext: Context) {
         val NIGHT_DISPLAY_MODE = stringPreferencesKey("night_display_mode")
         val AUTO_RECONNECT_IGNITION = booleanPreferencesKey("auto_reconnect_ignition")
         val SHOW_SPEED_LIMIT = booleanPreferencesKey("show_speed_limit")
+        val SPEED_ALERT_ENABLED = booleanPreferencesKey("speed_alert_enabled")
+        val SPEED_ALERT_TOLERANCE_KPH = intPreferencesKey("speed_alert_tolerance_kph")
         val SHOW_CALL_OVERLAY = booleanPreferencesKey("show_call_overlay")
         val SHOW_MUSIC_CONTROLS = booleanPreferencesKey("show_music_controls")
         val EXTERNAL_BRIDGE_ENABLED = booleanPreferencesKey("external_bridge_enabled")
@@ -81,6 +107,7 @@ class PreferencesRepository(private val appContext: Context) {
         val SHOW_ALL_BLE = booleanPreferencesKey("show_all_ble_devices")
         val RECENT_DESTINATIONS = stringPreferencesKey("recent_destinations")
         val OFFLINE_CACHED_ROUTE = stringPreferencesKey("offline_cached_route")
+        val TRIP_HISTORY_JSON = stringPreferencesKey("trip_history_json")
     }
 
     val preferencesFlow: Flow<TripperPreferences> = appContext.tripperDataStore.data.map { prefs ->
@@ -101,6 +128,8 @@ class PreferencesRepository(private val appContext: Context) {
             nightDisplayMode = nightMode,
             autoReconnectOnIgnition = prefs[Keys.AUTO_RECONNECT_IGNITION] ?: true,
             showSpeedLimit = prefs[Keys.SHOW_SPEED_LIMIT] ?: true,
+            speedAlertEnabled = prefs[Keys.SPEED_ALERT_ENABLED] ?: true,
+            speedAlertToleranceKph = (prefs[Keys.SPEED_ALERT_TOLERANCE_KPH] ?: 3).coerceIn(0, 20),
             showCallOverlay = prefs[Keys.SHOW_CALL_OVERLAY] ?: true,
             showMusicControls = prefs[Keys.SHOW_MUSIC_CONTROLS] ?: true,
             externalBridgeEnabled = prefs[Keys.EXTERNAL_BRIDGE_ENABLED] ?: true,
@@ -114,6 +143,10 @@ class PreferencesRepository(private val appContext: Context) {
             showAllBleDevices = prefs[Keys.SHOW_ALL_BLE] ?: false,
             recentDestinations = decodeRecentDestinations(prefs[Keys.RECENT_DESTINATIONS].orEmpty())
         )
+    }
+
+    val tripHistoryFlow: Flow<List<TripHistoryRecord>> = appContext.tripperDataStore.data.map { prefs ->
+        decodeTripHistory(prefs[Keys.TRIP_HISTORY_JSON].orEmpty())
     }
 
     suspend fun setImperialUnits(enabled: Boolean) {
@@ -142,6 +175,14 @@ class PreferencesRepository(private val appContext: Context) {
 
     suspend fun setShowSpeedLimit(enabled: Boolean) {
         appContext.tripperDataStore.edit { it[Keys.SHOW_SPEED_LIMIT] = enabled }
+    }
+
+    suspend fun setSpeedAlertEnabled(enabled: Boolean) {
+        appContext.tripperDataStore.edit { it[Keys.SPEED_ALERT_ENABLED] = enabled }
+    }
+
+    suspend fun setSpeedAlertToleranceKph(toleranceKph: Int) {
+        appContext.tripperDataStore.edit { it[Keys.SPEED_ALERT_TOLERANCE_KPH] = toleranceKph.coerceIn(0, 20) }
     }
 
     suspend fun setShowCallOverlay(enabled: Boolean) {
@@ -262,6 +303,72 @@ class PreferencesRepository(private val appContext: Context) {
             }).take(6)
             prefs[Keys.RECENT_DESTINATIONS] = encodeRecentDestinations(updated)
         }
+    }
+
+    suspend fun addTripHistoryRecord(record: TripHistoryRecord) {
+        appContext.tripperDataStore.edit { prefs ->
+            val current = decodeTripHistory(prefs[Keys.TRIP_HISTORY_JSON].orEmpty())
+            val updated = (listOf(record) + current.filterNot { it.id == record.id }).take(100)
+            prefs[Keys.TRIP_HISTORY_JSON] = encodeTripHistory(updated)
+        }
+    }
+
+    suspend fun deleteTripHistoryRecord(id: String) {
+        appContext.tripperDataStore.edit { prefs ->
+            val current = decodeTripHistory(prefs[Keys.TRIP_HISTORY_JSON].orEmpty())
+            val updated = current.filterNot { it.id == id }
+            prefs[Keys.TRIP_HISTORY_JSON] = encodeTripHistory(updated)
+        }
+    }
+
+    suspend fun clearTripHistory() {
+        appContext.tripperDataStore.edit { prefs ->
+            prefs[Keys.TRIP_HISTORY_JSON] = ""
+        }
+    }
+
+    private fun encodeTripHistory(records: List<TripHistoryRecord>): String {
+        val payload = TripHistoryListPayload(
+            trips = records.map { r ->
+                TripHistoryItemPayload(
+                    id = r.id,
+                    title = r.title,
+                    originName = r.originName,
+                    destinationName = r.destinationName,
+                    startedAtMs = r.startedAtMs,
+                    endedAtMs = r.endedAtMs,
+                    durationSeconds = r.durationSeconds,
+                    distanceMeters = r.distanceMeters,
+                    avgSpeedKph = r.avgSpeedKph,
+                    maxSpeedKph = r.maxSpeedKph,
+                    overspeedAlerts = r.overspeedAlerts,
+                    sourceLabel = r.sourceLabel
+                )
+            }
+        )
+        return tripHistoryAdapter.toJson(payload)
+    }
+
+    private fun decodeTripHistory(raw: String): List<TripHistoryRecord> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            tripHistoryAdapter.fromJson(raw)?.trips.orEmpty().map { item ->
+                TripHistoryRecord(
+                    id = item.id,
+                    title = item.title,
+                    originName = item.originName,
+                    destinationName = item.destinationName,
+                    startedAtMs = item.startedAtMs,
+                    endedAtMs = item.endedAtMs,
+                    durationSeconds = item.durationSeconds,
+                    distanceMeters = item.distanceMeters,
+                    avgSpeedKph = item.avgSpeedKph,
+                    maxSpeedKph = item.maxSpeedKph,
+                    overspeedAlerts = item.overspeedAlerts,
+                    sourceLabel = item.sourceLabel
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun encodeRecentDestinations(items: List<SavedDestination>): String =

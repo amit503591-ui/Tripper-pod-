@@ -1,6 +1,12 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -42,8 +48,10 @@ import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.BluetoothDisabled
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.LightMode
@@ -57,6 +65,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -70,6 +79,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,6 +95,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.routing.NavigationRepository
 import com.example.domain.model.ActiveRoute
+import com.example.domain.model.ActiveTripRecorderState
 import com.example.domain.model.BleConnectionState
 import com.example.domain.model.ClockTheme
 import com.example.domain.model.EtaDisplayMode
@@ -92,6 +103,7 @@ import com.example.domain.model.GpsFix
 import com.example.domain.model.IncomingCallHud
 import com.example.domain.model.NightDisplayMode
 import com.example.domain.model.NowPlayingHud
+import com.example.domain.model.PodDialTheme
 import com.example.domain.model.PodDisplayState
 import com.example.domain.model.PodMode
 import com.example.domain.model.SavedDestination
@@ -108,6 +120,7 @@ import com.example.ui.theme.SignalCrimson
 import com.example.ui.theme.SteelDim
 import com.example.ui.theme.SteelMuted
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun CockpitScreen(
@@ -115,9 +128,11 @@ fun CockpitScreen(
     bleState: BleConnectionState,
     gpsFix: GpsFix,
     activeRoute: ActiveRoute?,
+    activeTripRecorder: ActiveTripRecorderState,
     preferences: TripperPreferences,
     incomingCall: IncomingCallHud?,
     nowPlaying: NowPlayingHud,
+    isSpeedAlertDismissed: Boolean,
     isBridgeGranted: Boolean,
     isOnline: Boolean,
     hasOfflineRoute: Boolean,
@@ -125,9 +140,11 @@ fun CockpitScreen(
     isExpandedScreen: Boolean,
     onSelectMode: (PodMode) -> Unit,
     onSelectClockTheme: (ClockTheme) -> Unit,
+    onSelectDialTheme: (PodDialTheme) -> Unit,
     onCycleNightMode: () -> Unit,
     onCycleEtaMode: () -> Unit,
     onOpenNavigate: () -> Unit,
+    onOpenTrips: () -> Unit,
     onOpenPodBle: () -> Unit,
     onResumeOfflineRoute: () -> Unit,
     onSelectRecent: (SavedDestination) -> Unit,
@@ -137,6 +154,7 @@ fun CockpitScreen(
     onNextStep: () -> Unit,
     onAnswerCall: () -> Unit,
     onDeclineCall: () -> Unit,
+    onDismissSpeedAlert: () -> Unit,
     onMediaPrev: () -> Unit,
     onMediaPlayPause: () -> Unit,
     onMediaNext: () -> Unit,
@@ -174,6 +192,39 @@ fun CockpitScreen(
             )
 
             Spacer(modifier = Modifier.height(10.dp))
+
+            // High-Visibility Visual Overspeed Notification Banner (GPS speed > road speed limit)
+            val showSpeedAlertBanner = preferences.showSpeedLimit &&
+                preferences.speedAlertEnabled &&
+                !isSpeedAlertDismissed &&
+                podDisplay.isExceedingSpeedLimit(preferences.speedAlertToleranceKph)
+            AnimatedVisibility(
+                visible = showSpeedAlertBanner,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                SpeedLimitAlertBanner(
+                    podDisplay = podDisplay,
+                    useImperialUnits = preferences.useImperialUnits,
+                    toleranceKph = preferences.speedAlertToleranceKph,
+                    onDismiss = onDismissSpeedAlert
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            // Live Trip Recording Pill (tapping jumps to Trip History & Logbook)
+            AnimatedVisibility(
+                visible = activeTripRecorder.isRecording,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                ActiveTripPillBar(
+                    recorder = activeTripRecorder,
+                    useImperialUnits = preferences.useImperialUnits,
+                    onClick = onOpenTrips
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
 
             // Non-interrupting Incoming Caller Overlay (never covers the Pod Turn Dial!)
             AnimatedVisibility(
@@ -220,6 +271,8 @@ fun CockpitScreen(
                             etaDisplayMode = preferences.etaDisplayMode,
                             nightMode = preferences.nightDisplayMode,
                             showSpeedLimit = preferences.showSpeedLimit,
+                            speedAlertEnabled = preferences.speedAlertEnabled,
+                            speedAlertToleranceKph = preferences.speedAlertToleranceKph,
                             modifier = Modifier.size(310.dp)
                         )
                         if (podDisplay.podMode == PodMode.CLOCK) {
@@ -227,6 +280,11 @@ fun CockpitScreen(
                             ClockThemeSelectorRow(
                                 selected = preferences.clockTheme,
                                 onSelect = onSelectClockTheme
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            PodBezelThemeSelectorRow(
+                                selected = preferences.dialTheme,
+                                onSelect = onSelectDialTheme
                             )
                         }
                     }
@@ -267,6 +325,8 @@ fun CockpitScreen(
                         etaDisplayMode = preferences.etaDisplayMode,
                         nightMode = preferences.nightDisplayMode,
                         showSpeedLimit = preferences.showSpeedLimit,
+                        speedAlertEnabled = preferences.speedAlertEnabled,
+                        speedAlertToleranceKph = preferences.speedAlertToleranceKph,
                         modifier = Modifier.size(286.dp)
                     )
                 }
@@ -276,6 +336,11 @@ fun CockpitScreen(
                     ClockThemeSelectorRow(
                         selected = preferences.clockTheme,
                         onSelect = onSelectClockTheme
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    PodBezelThemeSelectorRow(
+                        selected = preferences.dialTheme,
+                        onSelect = onSelectDialTheme
                     )
                 }
 
@@ -704,6 +769,191 @@ private fun ClockThemeSelectorRow(
                     selectedLabelColor = MaterialTheme.colorScheme.primary
                 ),
                 modifier = Modifier.testTag("clock_theme_${theme.name.lowercase()}")
+            )
+        }
+    }
+}
+
+@Composable
+private fun PodBezelThemeSelectorRow(
+    selected: PodDialTheme,
+    onSelect: (PodDialTheme) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        PodDialTheme.entries.forEach { theme ->
+            val isSelected = theme == selected
+            FilterChip(
+                selected = isSelected,
+                onClick = { onSelect(theme) },
+                leadingIcon = {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(Color(theme.previewHex))
+                    )
+                },
+                label = {
+                    Text(
+                        text = theme.displayName,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                ),
+                modifier = Modifier.testTag("dial_theme_${theme.name.lowercase()}")
+            )
+        }
+    }
+}
+
+@Composable
+private fun SpeedLimitAlertBanner(
+    podDisplay: PodDisplayState,
+    useImperialUnits: Boolean,
+    toleranceKph: Int,
+    onDismiss: () -> Unit
+) {
+    val limitKph = podDisplay.speedLimitKph ?: return
+    val (speedStr, speedUnit) = NavigationRepository.formatSpeed(podDisplay.speedMps, useImperialUnits)
+    val limitDisplay = if (useImperialUnits) (limitKph * 0.621371).roundToInt() else limitKph
+    val overKph = podDisplay.speedOverLimitKph(toleranceKph)
+    val overDisplay = if (useImperialUnits) (overKph * 0.621371).roundToInt().coerceAtLeast(1) else overKph
+
+    val pulse = rememberInfiniteTransition(label = "speed_banner_pulse")
+    val borderAlpha by pulse.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "speed_banner_alpha"
+    )
+
+    Surface(
+        color = SignalCrimson.copy(alpha = 0.22f),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(2.dp, SignalCrimson.copy(alpha = borderAlpha), RoundedCornerShape(16.dp))
+            .testTag("speed_limit_alert_banner")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(SignalCrimson)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.WarningAmber,
+                        contentDescription = "Speed Limit Exceeded",
+                        tint = GaugeIvory,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "SLOW DOWN · +$overDisplay $speedUnit OVER",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = SignalCrimson
+                    )
+                    Text(
+                        text = "GPS $speedStr $speedUnit  (Limit $limitDisplay $speedUnit)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    val road = podDisplay.speedLimitRoadName.ifBlank { podDisplay.roadName }
+                    if (road.isNotBlank()) {
+                        Text(
+                            text = road,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(48.dp).testTag("dismiss_speed_alert_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Dismiss Speed Alert",
+                    tint = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveTripPillBar(
+    recorder: ActiveTripRecorderState,
+    useImperialUnits: Boolean,
+    onClick: () -> Unit
+) {
+    val distText = NavigationRepository.formatTotalDistance(recorder.distanceMeters, useImperialUnits)
+    val mins = recorder.elapsedSeconds / 60
+    val secs = recorder.elapsedSeconds % 60
+    val timeText = String.format(Locale.US, "%02d:%02d", mins, secs)
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, PodMint.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .testTag("cockpit_active_trip_pill")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Filled.FiberManualRecord,
+                    contentDescription = "Recording Trip",
+                    tint = SignalCrimson,
+                    modifier = Modifier.size(12.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "TRIP REC · $distText · $timeText",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = PodMint
+                )
+            }
+            Text(
+                text = "LOGBOOK →",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }

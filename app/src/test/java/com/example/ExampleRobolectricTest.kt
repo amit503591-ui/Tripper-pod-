@@ -8,10 +8,12 @@ import com.example.domain.model.ClockTheme
 import com.example.domain.model.EtaDisplayMode
 import com.example.domain.model.ManeuverType
 import com.example.domain.model.NightDisplayMode
+import com.example.domain.model.PodDialTheme
 import com.example.domain.model.PodDisplayState
 import com.example.domain.model.PodMode
 import com.example.ui.TripperViewModel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -88,5 +90,27 @@ class ExampleRobolectricTest {
         assertTrue(parsed.isCharging)
         assertEquals(12650, parsed.voltageMv)
         assertEquals("Pod Telemetry", parsed.sourceLabel)
+    }
+
+    @Test
+    fun overspeedDetectionAndCustomThemesWork() {
+        val state = PodDisplayState(
+            speedMps = 22.0f, // 79.2 km/h
+            speedLimitKph = 60
+        )
+        assertTrue(state.isExceedingSpeedLimit(toleranceKph = 3))
+        assertEquals(19, state.speedOverLimitKph(toleranceKph = 3))
+        assertFalse(state.isExceedingSpeedLimit(toleranceKph = 20))
+
+        // Verify expanded custom themes
+        assertEquals(8, PodDialTheme.entries.size)
+        assertEquals(7, ClockTheme.entries.size)
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = TripperViewModel(app)
+        vm.startManualTripRecording()
+        assertTrue(vm.activeTripRecorder.value.isRecording)
+        vm.stopAndSaveActiveTrip()
+        assertFalse(vm.activeTripRecorder.value.isRecording)
     }
 }

@@ -28,10 +28,84 @@ class TripperSyncService : Service() {
         private const val CHANNEL_ID = "tripper_pod_nav_sync"
         private const val NOTIFICATION_ID = 4101
 
+        private const val SPEED_ALERT_CHANNEL_ID = "tripper_speed_limit_alert"
+        private const val SPEED_ALERT_NOTIFICATION_ID = 4102
+
         const val ACTION_START_OR_UPDATE = "com.example.service.ACTION_START_OR_UPDATE"
         const val ACTION_STOP = "com.example.service.ACTION_STOP"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE = "extra_subtitle"
+
+        fun showSpeedLimitAlertNotification(
+            context: Context,
+            currentSpeedText: String,
+            limitText: String,
+            roadName: String
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) return
+            }
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                manager.getNotificationChannel(SPEED_ALERT_CHANNEL_ID) == null
+            ) {
+                val channel = NotificationChannel(
+                    SPEED_ALERT_CHANNEL_ID,
+                    context.getString(R.string.speed_alert_channel_name),
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = context.getString(R.string.speed_alert_channel_desc)
+                    enableLights(true)
+                    lightColor = 0xFFE54D42.toInt()
+                    setShowBadge(false)
+                }
+                manager.createNotificationChannel(channel)
+            }
+
+            val openAppIntent = PendingIntent.getActivity(
+                context,
+                1,
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            val subtitle = buildString {
+                append("GPS $currentSpeedText · Limit $limitText")
+                if (roadName.isNotBlank()) append(" · $roadName")
+            }
+
+            val notification = NotificationCompat.Builder(context, SPEED_ALERT_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setContentTitle("Slow Down — Speed Limit Exceeded")
+                .setContentText(subtitle)
+                .setColor(0xFFE54D42.toInt())
+                .setColorized(true)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openAppIntent)
+                .build()
+
+            try {
+                manager.notify(SPEED_ALERT_NOTIFICATION_ID, notification)
+            } catch (_: SecurityException) {
+            }
+        }
+
+        fun clearSpeedLimitAlertNotification(context: Context) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            try {
+                manager.cancel(SPEED_ALERT_NOTIFICATION_ID)
+            } catch (_: Exception) {
+            }
+        }
 
         fun startOrUpdate(context: Context, title: String, subtitle: String) {
             if (!canRunForegroundService(context)) return

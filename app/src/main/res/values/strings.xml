@@ -2,6 +2,7 @@
     <string name="app_name">Tripper Sync</string>
     <string name="nav_cockpit">Cockpit</string>
     <string name="nav_navigate">Navigate</string>
+    <string name="nav_trips">Trips</string>
     <string name="nav_pod">Pod BLE</string>
     <string name="pod_connected">POD SYNCED</string>
     <string name="pod_connecting">PAIRING…</string>
@@ -20,4 +21,6 @@
     <string name="disclaimer_independent">Independent BLE navigation companion for Royal Enfield Tripper Pod &amp; compatible GATT displays.</string>
     <string name="fgs_channel_name">Tripper Pod Sync</string>
     <string name="fgs_channel_desc">Maintains real-time Bluetooth turn-by-turn navigation sync with your Tripper Pod.</string>
+    <string name="speed_alert_channel_name">Speed Limit Visual Alerts</string>
+    <string name="speed_alert_channel_desc">Displays high-visibility visual warnings when GPS speed exceeds the road speed limit.</string>
 </resources>

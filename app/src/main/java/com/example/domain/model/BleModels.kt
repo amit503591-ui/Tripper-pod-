@@ -58,17 +58,25 @@ data class BleConnectionState(
     val isLowBattery: Boolean get() = podBatteryPercent != null && podBatteryPercent <= 20
 }
 
-enum class PodDialTheme(val displayName: String) {
-    HERITAGE_BRASS("Heritage Brass"),
-    CLASSIC_OBSIDIAN("Obsidian Chrome"),
-    NIGHT_CRIMSON("Night Crimson")
+enum class PodDialTheme(val displayName: String, val previewHex: Long) {
+    HERITAGE_BRASS("Heritage Brass", 0xFFF29F3D),
+    CLASSIC_OBSIDIAN("Obsidian Chrome", 0xFFD5DCE6),
+    NIGHT_CRIMSON("Night Crimson", 0xFFE54D42),
+    HIMALAYAN_SLATE("Himalayan Slate", 0xFF4FD1E8),
+    INTERCEPTOR_GOLD("Interceptor Gold", 0xFFF7C948),
+    HUNTER_NEON("Hunter Neon", 0xFF6EEB83),
+    DESERT_SAND("Desert Storm", 0xFFE6A15C),
+    BRITISH_RACING("Racing Green", 0xFF2D7A4F)
 }
 
 enum class ClockTheme(val displayName: String, val bleThemeId: Byte) {
     HERITAGE_ANALOG("Heritage Analog", 0x01),
     DIGITAL_CHRONO("Digital Chrono", 0x02),
     MINIMALIST_AVIATOR("Aviator Dial", 0x03),
-    STEALTH_NIGHT("Stealth Night", 0x04)
+    STEALTH_NIGHT("Stealth Night", 0x04),
+    TACHOMETER_SPORT("Tach Sport", 0x05),
+    CLASSIC_ROMAN("Royal Roman", 0x06),
+    TOURING_TELEMETRY("Touring HUD", 0x07)
 }
 
 enum class EtaDisplayMode(val displayName: String, val bleModeId: Byte) {
@@ -101,6 +109,8 @@ data class TripperPreferences(
     val nightDisplayMode: NightDisplayMode = NightDisplayMode.COCKPIT_DARK,
     val autoReconnectOnIgnition: Boolean = true,
     val showSpeedLimit: Boolean = true,
+    val speedAlertEnabled: Boolean = true,
+    val speedAlertToleranceKph: Int = 3,
     val showCallOverlay: Boolean = true,
     val showMusicControls: Boolean = true,
     val externalBridgeEnabled: Boolean = true,

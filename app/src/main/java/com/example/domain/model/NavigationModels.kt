@@ -148,6 +148,7 @@ data class PodDisplayState(
     val arrivalTimeText: String = "--:--",
     val speedMps: Float = 0f,
     val speedLimitKph: Int? = null,
+    val speedLimitRoadName: String = "",
     val bearingDegrees: Float = 0f,
     val compassAzimuthDegrees: Float = 0f,
     val compassCardinal: String = "N",
@@ -157,7 +158,9 @@ data class PodDisplayState(
     val clockSecond: Int = 0,
     val dateLabel: String = "",
     val currentStepIndex: Int = 0,
-    val totalSteps: Int = 0
+    val totalSteps: Int = 0,
+    val liveTripDistanceMeters: Double = 0.0,
+    val liveTripDurationSeconds: Long = 0L
 ) {
     val turnApproachProgress: Float
         get() {
@@ -166,9 +169,55 @@ data class PodDisplayState(
             return (covered / stepTotalDistanceMeters).toFloat()
         }
 
-    fun isExceedingSpeedLimit(): Boolean {
+    fun isExceedingSpeedLimit(toleranceKph: Int = 3): Boolean {
         val limit = speedLimitKph ?: return false
         val currentKph = speedMps * 3.6f
-        return currentKph > (limit + 3f)
+        return currentKph > (limit + toleranceKph.coerceAtLeast(0))
     }
+
+    fun speedOverLimitKph(toleranceKph: Int = 3): Int {
+        val limit = speedLimitKph ?: return 0
+        val currentKph = speedMps * 3.6f
+        return if (currentKph > limit + toleranceKph.coerceAtLeast(0)) {
+            (currentKph - limit).toInt().coerceAtLeast(1)
+        } else {
+            0
+        }
+    }
+}
+
+data class TripHistoryRecord(
+    val id: String,
+    val title: String,
+    val originName: String,
+    val destinationName: String,
+    val startedAtMs: Long,
+    val endedAtMs: Long,
+    val durationSeconds: Long,
+    val distanceMeters: Double,
+    val avgSpeedKph: Float,
+    val maxSpeedKph: Float,
+    val overspeedAlerts: Int = 0,
+    val sourceLabel: String = "Built-In GPS"
+)
+
+data class ActiveTripRecorderState(
+    val isRecording: Boolean = false,
+    val isManualFreeRide: Boolean = false,
+    val title: String = "",
+    val originName: String = "Current GPS",
+    val destinationName: String = "Free Ride",
+    val sourceLabel: String = "Free Ride",
+    val startedAtMs: Long = 0L,
+    val elapsedSeconds: Long = 0L,
+    val distanceMeters: Double = 0.0,
+    val maxSpeedKph: Float = 0f,
+    val overspeedAlerts: Int = 0
+) {
+    val avgSpeedKph: Float
+        get() = if (elapsedSeconds > 0L) {
+            ((distanceMeters / 1000.0) / (elapsedSeconds / 3600.0)).toFloat().coerceIn(0f, 300f)
+        } else {
+            0f
+        }
 }
