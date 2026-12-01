@@ -1,7 +1,10 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,11 +41,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -55,6 +63,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.domain.model.EtaDisplayMode
 import com.example.domain.model.NightDisplayMode
+import com.example.ui.components.PermissionSetupModalSheet
 import com.example.ui.screens.CockpitScreen
 import com.example.ui.screens.NavigateScreen
 import com.example.ui.screens.PodBleScreen
@@ -86,6 +95,8 @@ fun TripperSyncApp(
     viewModel: TripperViewModel = viewModel()
 ) {
     val bleState by viewModel.bleState.collectAsStateWithLifecycle()
+    val permissionState by viewModel.permissionState.collectAsStateWithLifecycle()
+    val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
     val gpsFix by viewModel.gpsFix.collectAsStateWithLifecycle()
     val podDisplay by viewModel.podDisplay.collectAsStateWithLifecycle()
     val activeRoute by viewModel.activeRoute.collectAsStateWithLifecycle()
@@ -101,10 +112,25 @@ fun TripperSyncApp(
     val isOnline by viewModel.isDeviceOnline.collectAsStateWithLifecycle()
     val uiNotice by viewModel.uiNotice.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
     val snackbarHostState = remember { SnackbarHostState() }
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_COCKPIT
+
+    var showPermissionSheet by rememberSaveable { mutableStateOf(false) }
+    var blePromptedOnce by rememberSaveable { mutableStateOf(false) }
+    var locationPromptedOnce by rememberSaveable { mutableStateOf(false) }
+    var pendingScanAfterPermissions by rememberSaveable { mutableStateOf(false) }
+
+    val blePermanentlyDenied = blePromptedOnce && !permissionState.hasBluetoothPermissions &&
+        activity != null && !shouldShowBleRationale(activity)
+    val locationPermanentlyDenied = locationPromptedOnce && !permissionState.hasAnyLocationPermission &&
+        activity != null && !ActivityCompat.shouldShowRequestPermissionRationale(
+            activity,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
 
     LaunchedEffect(preferences.keepScreenOn) {
         onKeepScreenOnChanged(preferences.keepScreenOn)
@@ -117,7 +143,7 @@ fun TripperSyncApp(
         }
     }
 
-    // Refresh Bluetooth, GPS, and Notification Bridge status whenever returning from System Settings
+    // Refresh Bluetooth, GPS, Install Sources, and Notification Bridge status when returning from Settings
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -129,14 +155,42 @@ fun TripperSyncApp(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val allCorePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        blePromptedOnce = true
+        locationPromptedOnce = true
+        viewModel.onPermissionsUpdated()
+        if (pendingScanAfterPermissions && viewModel.hasBlePermissions()) {
+            pendingScanAfterPermissions = false
+            showPermissionSheet = false
+            viewModel.startPodScan()
+        } else if (viewModel.permissionState.value.allCoreRidePermissionsGranted) {
+            showPermissionSheet = false
+        }
+    }
+
     val blePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        blePromptedOnce = true
         viewModel.onPermissionsUpdated()
+        if (pendingScanAfterPermissions && viewModel.hasBlePermissions()) {
+            pendingScanAfterPermissions = false
+            showPermissionSheet = false
+            viewModel.startPodScan()
+        }
     }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        locationPromptedOnce = true
+        viewModel.onPermissionsUpdated()
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
     ) {
         viewModel.onPermissionsUpdated()
     }
@@ -145,6 +199,21 @@ fun TripperSyncApp(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         viewModel.refreshSystemStatus()
+    }
+
+    fun requestAllCorePermissions() {
+        val perms = buildSet {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        allCorePermissionLauncher.launch(perms.toTypedArray())
     }
 
     fun requestBlePermissions() {
@@ -173,6 +242,20 @@ fun TripperSyncApp(
             }
         }
         locationPermissionLauncher.launch(perms.toTypedArray())
+    }
+
+    fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    fun requestEnableBluetooth() {
+        try {
+            enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        } catch (_: Exception) {
+            viewModel.openAppDetailsSettings()
+        }
     }
 
     fun navigateToTab(route: String) {
@@ -253,6 +336,7 @@ fun TripperSyncApp(
                                 CockpitScreen(
                                     podDisplay = podDisplay,
                                     bleState = bleState,
+                                    permissionState = permissionState,
                                     gpsFix = gpsFix,
                                     activeRoute = activeRoute,
                                     activeTripRecorder = activeTripRecorder,
@@ -281,6 +365,7 @@ fun TripperSyncApp(
                                     onOpenNavigate = { navigateToTab(ROUTE_NAVIGATE) },
                                     onOpenTrips = { navigateToTab(ROUTE_TRIPS) },
                                     onOpenPodBle = { navigateToTab(ROUTE_POD) },
+                                    onOpenPermissionSheet = { showPermissionSheet = true },
                                     onResumeOfflineRoute = { viewModel.loadOfflineCachedRouteAndStart() },
                                     onSelectRecent = { dest ->
                                         viewModel.selectRecentDestination(dest)
@@ -297,7 +382,13 @@ fun TripperSyncApp(
                                     onMediaPlayPause = viewModel::mediaPlayPause,
                                     onMediaNext = viewModel::mediaNext,
                                     onRefreshBattery = viewModel::refreshPodBattery,
-                                    onRequestLocationPermission = { requestLocationPermissions() }
+                                    onRequestLocationPermission = {
+                                        if (permissionState.hasAnyLocationPermission) {
+                                            viewModel.refreshSystemStatus()
+                                        } else {
+                                            showPermissionSheet = true
+                                        }
+                                    }
                                 )
                             }
 
@@ -327,7 +418,7 @@ fun TripperSyncApp(
                                     },
                                     onLaunchExternalApp = viewModel::launchInExternalNavApp,
                                     onClearPlannedRoute = viewModel::clearPlannedRoute,
-                                    onRequestLocationPermission = { requestLocationPermissions() }
+                                    onRequestLocationPermission = { showPermissionSheet = true }
                                 )
                             }
 
@@ -336,38 +427,55 @@ fun TripperSyncApp(
                                     tripHistory = tripHistory,
                                     activeRecorder = activeTripRecorder,
                                     useImperialUnits = preferences.useImperialUnits,
-                                    hasLocationPermission = viewModel.hasLocationPermission(),
+                                    hasLocationPermission = permissionState.hasAnyLocationPermission,
                                     onStartFreeRide = viewModel::startManualTripRecording,
                                     onStopAndSaveTrip = viewModel::stopAndSaveActiveTrip,
                                     onDeleteTrip = viewModel::deleteTripRecord,
                                     onClearAllTrips = viewModel::clearAllTripHistory,
-                                    onRequestLocationPermission = { requestLocationPermissions() }
+                                    onRequestLocationPermission = { showPermissionSheet = true }
                                 )
                             }
 
                             composable(ROUTE_POD) {
                                 PodBleScreen(
                                     bleState = bleState,
+                                    permissionState = permissionState,
+                                    blePermanentlyDenied = blePermanentlyDenied,
+                                    locationPermanentlyDenied = locationPermanentlyDenied,
+                                    appUpdateState = appUpdateState,
                                     preferences = preferences,
                                     isNotificationAccessGranted = isBridgeGranted,
                                     isBridgeConnected = isBridgeConnected,
+                                    onRequestAllCorePermissions = { requestAllCorePermissions() },
                                     onRequestBlePermissions = { requestBlePermissions() },
-                                    onRequestEnableBluetooth = {
-                                        try {
-                                            enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-                                        } catch (_: Exception) {
-                                        }
-                                    },
+                                    onRequestEnableBluetooth = { requestEnableBluetooth() },
+                                    onRequestLocationPermissions = { requestLocationPermissions() },
+                                    onOpenLocationSettings = viewModel::openLocationSettings,
+                                    onRequestNotificationPermission = { requestNotificationPermission() },
+                                    onOpenAppSettings = viewModel::openAppDetailsSettings,
                                     onStartScan = {
-                                        if (viewModel.hasBlePermissions()) {
+                                        if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
                                             viewModel.startPodScan()
                                         } else {
-                                            requestBlePermissions()
+                                            pendingScanAfterPermissions = true
+                                            showPermissionSheet = true
                                         }
                                     },
                                     onStopScan = viewModel::stopPodScan,
-                                    onConnectDevice = viewModel::connectToPod,
-                                    onReconnectSavedPod = viewModel::reconnectSavedPod,
+                                    onConnectDevice = { address, name ->
+                                        if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
+                                            viewModel.connectToPod(address, name)
+                                        } else {
+                                            showPermissionSheet = true
+                                        }
+                                    },
+                                    onReconnectSavedPod = {
+                                        if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
+                                            viewModel.reconnectSavedPod()
+                                        } else {
+                                            showPermissionSheet = true
+                                        }
+                                    },
                                     onArmAutoReconnect = viewModel::armAutoReconnectNow,
                                     onDisconnect = viewModel::disconnectPod,
                                     onForgetSavedPod = viewModel::forgetSavedPod,
@@ -390,13 +498,55 @@ fun TripperSyncApp(
                                     onSetSyncClockIdle = viewModel::setSyncClockWhenIdle,
                                     onSetKeepScreenOn = viewModel::setKeepScreenOn,
                                     onSetShowAllBle = viewModel::setShowAllBleDevices,
-                                    onSaveCustomUuids = viewModel::saveCustomUuids
+                                    onSaveCustomUuids = viewModel::saveCustomUuids,
+                                    onSaveGithubUpdateRepo = viewModel::saveGithubUpdateRepo,
+                                    onCheckForUpdates = viewModel::checkForGitHubUpdates,
+                                    onDownloadUpdate = viewModel::downloadAndInstallGitHubUpdate,
+                                    onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                                    onInstallDownloadedApk = viewModel::installDownloadedApk,
+                                    onOpenInstallPermissionSettings = viewModel::openUnknownSourcesInstallSettings,
+                                    onOpenGitHubReleasePage = viewModel::openGitHubReleaseUrl
                                 )
                             }
                         }
                     }
                 }
             }
+
+            // Dedicated Permission Handling Modal Bottom Sheet Layer
+            if (showPermissionSheet) {
+                PermissionSetupModalSheet(
+                    permissionState = permissionState,
+                    blePermanentlyDenied = blePermanentlyDenied,
+                    locationPermanentlyDenied = locationPermanentlyDenied,
+                    onDismiss = {
+                        pendingScanAfterPermissions = false
+                        showPermissionSheet = false
+                    },
+                    onRequestAllCore = { requestAllCorePermissions() },
+                    onRequestBluetooth = { requestBlePermissions() },
+                    onEnableBluetooth = { requestEnableBluetooth() },
+                    onRequestLocation = { requestLocationPermissions() },
+                    onOpenLocationSettings = viewModel::openLocationSettings,
+                    onRequestNotifications = { requestNotificationPermission() },
+                    onOpenAppSettings = viewModel::openAppDetailsSettings
+                )
+            }
         }
     }
+}
+
+private fun shouldShowBleRationale(activity: Activity): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.BLUETOOTH_SCAN) ||
+            ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.BLUETOOTH_CONNECT)
+    } else {
+        ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

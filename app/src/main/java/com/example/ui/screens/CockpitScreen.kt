@@ -98,6 +98,7 @@ import com.example.domain.model.ActiveRoute
 import com.example.domain.model.ActiveTripRecorderState
 import com.example.domain.model.BleConnectionState
 import com.example.domain.model.ClockTheme
+import com.example.domain.model.DevicePermissionState
 import com.example.domain.model.EtaDisplayMode
 import com.example.domain.model.GpsFix
 import com.example.domain.model.IncomingCallHud
@@ -108,6 +109,7 @@ import com.example.domain.model.PodDisplayState
 import com.example.domain.model.PodMode
 import com.example.domain.model.SavedDestination
 import com.example.domain.model.TripperPreferences
+import com.example.ui.components.PermissionSetupBanner
 import com.example.ui.components.RouteMapCanvas
 import com.example.ui.components.TripperPodDial
 import com.example.ui.components.formatCustomEtaText
@@ -126,6 +128,7 @@ import kotlin.math.roundToInt
 fun CockpitScreen(
     podDisplay: PodDisplayState,
     bleState: BleConnectionState,
+    permissionState: DevicePermissionState,
     gpsFix: GpsFix,
     activeRoute: ActiveRoute?,
     activeTripRecorder: ActiveTripRecorderState,
@@ -146,6 +149,7 @@ fun CockpitScreen(
     onOpenNavigate: () -> Unit,
     onOpenTrips: () -> Unit,
     onOpenPodBle: () -> Unit,
+    onOpenPermissionSheet: () -> Unit,
     onResumeOfflineRoute: () -> Unit,
     onSelectRecent: (SavedDestination) -> Unit,
     onStopNavigation: () -> Unit,
@@ -190,6 +194,15 @@ fun CockpitScreen(
                 onRefreshBattery = onRefreshBattery,
                 onOpenPodBle = onOpenPodBle
             )
+
+            // Dedicated Bluetooth & Location Permission Handling Banner
+            if (!permissionState.allCoreRidePermissionsGranted || !permissionState.isBluetoothEnabled) {
+                Spacer(modifier = Modifier.height(10.dp))
+                PermissionSetupBanner(
+                    permissionState = permissionState,
+                    onOpenPermissionSheet = onOpenPermissionSheet
+                )
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
 

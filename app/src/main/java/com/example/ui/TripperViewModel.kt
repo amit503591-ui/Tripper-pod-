@@ -1,11 +1,20 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.ble.TripperBleManager
 import com.example.data.bridge.TripperBridgeBus
 import com.example.data.location.LocationTracker
@@ -13,15 +22,21 @@ import com.example.data.prefs.PreferencesRepository
 import com.example.data.routing.NavigationRepository
 import com.example.data.routing.SpeedLimitRepository
 import com.example.data.sensors.CompassSensorManager
+import com.example.data.update.GitHubUpdateRepository
+import com.example.data.update.ReleaseCheckResult
 import com.example.domain.model.ActiveRoute
 import com.example.domain.model.ActiveTripRecorderState
+import com.example.domain.model.AppUpdateState
+import com.example.domain.model.AppUpdateStatus
 import com.example.domain.model.BleConnectionState
 import com.example.domain.model.ClockTheme
 import com.example.domain.model.CompassTelemetry
+import com.example.domain.model.DevicePermissionState
 import com.example.domain.model.EtaDisplayMode
 import com.example.domain.model.ExternalNavSource
 import com.example.domain.model.ExternalNavUpdate
 import com.example.domain.model.GeoPoint
+import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.GpsFix
 import com.example.domain.model.IncomingCallHud
 import com.example.domain.model.ManeuverType
@@ -36,7 +51,9 @@ import com.example.domain.model.SpeedLimitInfo
 import com.example.domain.model.TripHistoryRecord
 import com.example.domain.model.TripperPreferences
 import com.example.service.TripperSyncService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -82,6 +99,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private val navigationRepo = NavigationRepository()
     private val speedLimitRepo = SpeedLimitRepository()
     private val prefsRepo = PreferencesRepository(appContext)
+    private val updateRepo = GitHubUpdateRepository(appContext)
 
     val bleState: StateFlow<BleConnectionState> = bleManager.state
     val gpsFix: StateFlow<GpsFix> = locationTracker.gpsFix
@@ -129,6 +147,17 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private val _podDisplay = MutableStateFlow(buildIdleDisplayState(PodMode.CLOCK))
     val podDisplay: StateFlow<PodDisplayState> = _podDisplay.asStateFlow()
 
+    private val _permissionState = MutableStateFlow(computePermissionState())
+    val permissionState: StateFlow<DevicePermissionState> = _permissionState.asStateFlow()
+
+    private val _appUpdateState = MutableStateFlow(
+        AppUpdateState(
+            currentVersionName = BuildConfig.VERSION_NAME,
+            currentVersionCode = BuildConfig.VERSION_CODE
+        )
+    )
+    val appUpdateState: StateFlow<AppUpdateState> = _appUpdateState.asStateFlow()
+
     private val _uiNotice = MutableStateFlow<String?>(null)
     val uiNotice: StateFlow<String?> = _uiNotice.asStateFlow()
 
@@ -145,6 +174,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private var lastSpeedAlertNotificationMs: Long = 0L
     private var searchJob: Job? = null
     private var originSearchJob: Job? = null
+    private var updateDownloadJob: Job? = null
 
     companion object {
         private const val STEP_ADVANCE_RADIUS_M = 30.0
@@ -195,6 +225,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                     podAddress = prefs.savedPodAddress,
                     podName = prefs.savedPodName
                 )
+                if (prefs.githubUpdateRepo.isNotBlank()) {
+                    _appUpdateState.update { it.copy(repositorySlug = prefs.githubUpdateRepo) }
+                }
             }
         }
     }
@@ -538,6 +571,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         bleManager.refreshAdapterStatus()
         _isNotificationAccessGranted.value = TripperBridgeBus.isNotificationAccessEnabled(appContext)
         _isDeviceOnline.value = checkNetworkOnline()
+        _permissionState.value = computePermissionState()
         if (locationTracker.hasLocationPermission()) {
             locationTracker.startTracking(highFrequency = _activeRoute.value != null)
         }
@@ -547,6 +581,61 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         bleManager.refreshAdapterStatus()
         _isNotificationAccessGranted.value = TripperBridgeBus.isNotificationAccessEnabled(appContext)
         _isDeviceOnline.value = checkNetworkOnline()
+        _permissionState.value = computePermissionState()
+    }
+
+    private fun computePermissionState(): DevicePermissionState {
+        val hasFine = ContextCompat.checkSelfPermission(
+            appContext, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            appContext, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                appContext, Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val locEnabled = runCatching {
+            val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            when {
+                lm == null -> true
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> lm.isLocationEnabled
+                else -> lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                    lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            }
+        }.getOrDefault(true)
+
+        return DevicePermissionState(
+            hasBluetoothPermissions = bleManager.hasBleScanPermissions(),
+            isBluetoothEnabled = bleManager.isBluetoothEnabled(),
+            hasFineLocation = hasFine,
+            hasCoarseLocation = hasCoarse,
+            isLocationServicesEnabled = locEnabled,
+            hasNotificationPermission = hasNotif,
+            hasInstallUnknownAppsPermission = updateRepo.canRequestPackageInstalls(),
+            androidApiLevel = Build.VERSION.SDK_INT
+        )
+    }
+
+    fun openAppDetailsSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", appContext.packageName, null)
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(intent)
+        }
+    }
+
+    fun openLocationSettings() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(intent)
+        }
     }
 
     fun openNotificationBridgeSettings() {
@@ -555,6 +644,171 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     fun hasBlePermissions(): Boolean = bleManager.hasBleScanPermissions()
     fun hasLocationPermission(): Boolean = locationTracker.hasLocationPermission()
+
+    // --- GitHub Releases Direct APK Updater ---
+
+    fun saveGithubUpdateRepo(rawRepo: String) {
+        val normalized = GitHubUpdateRepository.normalizeRepositorySlug(rawRepo) ?: rawRepo.trim()
+        _appUpdateState.update { it.copy(repositorySlug = normalized) }
+        viewModelScope.launch {
+            prefsRepo.setGithubUpdateRepo(normalized)
+        }
+    }
+
+    fun checkForGitHubUpdates(overrideRepo: String? = null) {
+        val raw = (overrideRepo ?: _appUpdateState.value.repositorySlug).trim()
+        val normalized = GitHubUpdateRepository.normalizeRepositorySlug(raw)
+        if (normalized == null) {
+            _appUpdateState.update {
+                it.copy(
+                    status = AppUpdateStatus.Error(
+                        "Enter a valid GitHub repository as owner/repo (e.g. username/tripper-sync)."
+                    )
+                )
+            }
+            return
+        }
+
+        _appUpdateState.update {
+            it.copy(
+                repositorySlug = normalized,
+                status = AppUpdateStatus.Checking
+            )
+        }
+
+        viewModelScope.launch {
+            prefsRepo.setGithubUpdateRepo(normalized)
+            when (val res = updateRepo.fetchLatestRelease(normalized, BuildConfig.VERSION_NAME)) {
+                is ReleaseCheckResult.UpToDate -> {
+                    _appUpdateState.update {
+                        it.copy(
+                            status = AppUpdateStatus.UpToDate(res.latestTag),
+                            lastCheckedMs = System.currentTimeMillis()
+                        )
+                    }
+                    postNotice("Tripper Sync is already up to date (${res.latestTag})")
+                }
+                is ReleaseCheckResult.UpdateAvailable -> {
+                    _appUpdateState.update {
+                        it.copy(
+                            status = AppUpdateStatus.UpdateAvailable(res.release),
+                            lastCheckedMs = System.currentTimeMillis()
+                        )
+                    }
+                    postNotice("Update available: ${res.release.tagName}")
+                }
+                is ReleaseCheckResult.Failure -> {
+                    _appUpdateState.update {
+                        it.copy(
+                            status = AppUpdateStatus.Error(res.message),
+                            lastCheckedMs = System.currentTimeMillis()
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallGitHubUpdate(release: GitHubReleaseInfo) {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            _appUpdateState.update {
+                it.copy(
+                    status = AppUpdateStatus.Downloading(
+                        release = release,
+                        bytesDownloaded = 0L,
+                        totalBytes = release.apkSizeBytes
+                    )
+                )
+            }
+            var lastUiEmitMs = 0L
+            val result = updateRepo.downloadAndVerifyApk(
+                release = release,
+                onProgress = { downloaded, total ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiEmitMs >= 120L || (total > 0L && downloaded >= total)) {
+                        lastUiEmitMs = now
+                        _appUpdateState.update {
+                            it.copy(
+                                status = AppUpdateStatus.Downloading(
+                                    release = release,
+                                    bytesDownloaded = downloaded,
+                                    totalBytes = total
+                                )
+                            )
+                        }
+                    }
+                },
+                onVerifying = {
+                    _appUpdateState.update { it.copy(status = AppUpdateStatus.Verifying(release)) }
+                }
+            )
+
+            result.onSuccess { downloaded ->
+                _permissionState.value = computePermissionState()
+                _appUpdateState.update {
+                    it.copy(
+                        status = AppUpdateStatus.ReadyToInstall(
+                            release = release,
+                            localApkPath = downloaded.apkFile.absolutePath,
+                            sha256Verified = downloaded.sha256Verified
+                        )
+                    )
+                }
+                if (updateRepo.canRequestPackageInstalls()) {
+                    installDownloadedApk(downloaded.apkFile.absolutePath)
+                } else {
+                    postNotice("APK downloaded — allow app installs from Tripper Sync to finish updating")
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    _appUpdateState.update { it.copy(status = AppUpdateStatus.UpdateAvailable(release)) }
+                    postNotice("Update download canceled")
+                } else {
+                    _appUpdateState.update {
+                        it.copy(
+                            status = AppUpdateStatus.Error(
+                                err.message ?: "Failed to download APK from GitHub."
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+    }
+
+    fun installDownloadedApk(localApkPath: String) {
+        if (!updateRepo.canRequestPackageInstalls()) {
+            openUnknownSourcesInstallSettings()
+            return
+        }
+        val res = updateRepo.launchApkInstaller(File(localApkPath))
+        res.onFailure { err ->
+            postNotice(err.message ?: "Unable to launch Android package installer")
+        }
+    }
+
+    fun openUnknownSourcesInstallSettings() {
+        runCatching {
+            appContext.startActivity(updateRepo.createUnknownSourcesSettingsIntent())
+        }.onFailure {
+            openAppDetailsSettings()
+        }
+    }
+
+    fun openGitHubReleaseUrl(url: String) {
+        if (!GitHubUpdateRepository.isTrustedGitHubUrl(url)) return
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(intent)
+        }
+    }
 
     // --- Background Call & Music HUD Controls (Zero Navigation Interruption) ---
 

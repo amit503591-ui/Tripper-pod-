@@ -61,14 +61,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.domain.model.AppUpdateState
 import com.example.domain.model.BleConnectionState
-import com.example.domain.model.BleConnectionStatus
 import com.example.domain.model.ClockTheme
+import com.example.domain.model.DevicePermissionState
 import com.example.domain.model.EtaDisplayMode
+import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.NightDisplayMode
 import com.example.domain.model.PodDialTheme
 import com.example.domain.model.ScannedPodDevice
 import com.example.domain.model.TripperPreferences
+import com.example.ui.components.AppUpdateSection
+import com.example.ui.components.PermissionChecklistCard
 import com.example.ui.theme.CopperAmber
 import com.example.ui.theme.GaugeIvory
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -81,11 +85,20 @@ import java.util.Locale
 @Composable
 fun PodBleScreen(
     bleState: BleConnectionState,
+    permissionState: DevicePermissionState,
+    blePermanentlyDenied: Boolean,
+    locationPermanentlyDenied: Boolean,
+    appUpdateState: AppUpdateState,
     preferences: TripperPreferences,
     isNotificationAccessGranted: Boolean,
     isBridgeConnected: Boolean,
+    onRequestAllCorePermissions: () -> Unit,
     onRequestBlePermissions: () -> Unit,
     onRequestEnableBluetooth: () -> Unit,
+    onRequestLocationPermissions: () -> Unit,
+    onOpenLocationSettings: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onStartScan: () -> Unit,
     onStopScan: () -> Unit,
     onConnectDevice: (String, String) -> Unit,
@@ -112,7 +125,14 @@ fun PodBleScreen(
     onSetSyncClockIdle: (Boolean) -> Unit,
     onSetKeepScreenOn: (Boolean) -> Unit,
     onSetShowAllBle: (Boolean) -> Unit,
-    onSaveCustomUuids: (String, String) -> Unit
+    onSaveCustomUuids: (String, String) -> Unit,
+    onSaveGithubUpdateRepo: (String) -> Unit,
+    onCheckForUpdates: (String) -> Unit,
+    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
+    onCancelUpdateDownload: () -> Unit,
+    onInstallDownloadedApk: (String) -> Unit,
+    onOpenInstallPermissionSettings: () -> Unit,
+    onOpenGitHubReleasePage: (String) -> Unit
 ) {
     var showUuidDialog by remember { mutableStateOf(false) }
     var showPacketLog by remember { mutableStateOf(false) }
@@ -141,42 +161,20 @@ fun PodBleScreen(
                 )
             }
 
-            // Permission / Bluetooth Disabled Action Card
-            if (bleState.status == BleConnectionStatus.PERMISSION_REQUIRED ||
-                bleState.status == BleConnectionStatus.BLUETOOTH_DISABLED
-            ) {
-                item {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Text(
-                                text = bleState.statusMessage,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Button(
-                                onClick = {
-                                    if (bleState.status == BleConnectionStatus.PERMISSION_REQUIRED) {
-                                        onRequestBlePermissions()
-                                    } else {
-                                        onRequestEnableBluetooth()
-                                    }
-                                },
-                                modifier = Modifier.height(48.dp).testTag("ble_fix_permission_button")
-                            ) {
-                                Text(
-                                    if (bleState.status == BleConnectionStatus.PERMISSION_REQUIRED)
-                                        "Grant Bluetooth & Nearby Permission"
-                                    else "Enable Bluetooth"
-                                )
-                            }
-                        }
-                    }
-                }
+            // Dedicated Bluetooth & Location Permission Handling Checklist
+            item {
+                PermissionChecklistCard(
+                    permissionState = permissionState,
+                    blePermanentlyDenied = blePermanentlyDenied,
+                    locationPermanentlyDenied = locationPermanentlyDenied,
+                    onRequestAllCore = onRequestAllCorePermissions,
+                    onRequestBluetooth = onRequestBlePermissions,
+                    onEnableBluetooth = onRequestEnableBluetooth,
+                    onRequestLocation = onRequestLocationPermissions,
+                    onOpenLocationSettings = onOpenLocationSettings,
+                    onRequestNotifications = onRequestNotificationPermission,
+                    onOpenAppSettings = onOpenAppSettings
+                )
             }
 
             // Active Connected Pod / Ignition Auto-Reconnect Status Card
@@ -534,6 +532,21 @@ fun PodBleScreen(
                         }
                     }
                 }
+            }
+
+            // Direct GitHub Releases App Updater Section
+            item {
+                AppUpdateSection(
+                    updateState = appUpdateState,
+                    canInstallUnknownApps = permissionState.hasInstallUnknownAppsPermission,
+                    onSaveRepository = onSaveGithubUpdateRepo,
+                    onCheckForUpdates = onCheckForUpdates,
+                    onDownloadUpdate = onDownloadUpdate,
+                    onCancelDownload = onCancelUpdateDownload,
+                    onInstallDownloadedApk = onInstallDownloadedApk,
+                    onOpenInstallPermissionSettings = onOpenInstallPermissionSettings,
+                    onOpenReleasePage = onOpenGitHubReleasePage
+                )
             }
 
             item {

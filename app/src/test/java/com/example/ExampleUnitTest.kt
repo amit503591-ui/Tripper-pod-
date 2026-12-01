@@ -91,4 +91,78 @@ class ExampleUnitTest {
         assertNotNull(bas)
         assertEquals(78, bas!!.percent)
     }
+
+    @Test
+    fun githubUpdateValidationVersionAndChecksumWork() {
+        assertEquals(
+            "owner/tripper-sync",
+            com.example.data.update.GitHubUpdateRepository.normalizeRepositorySlug("https://github.com/owner/tripper-sync.git")
+        )
+        assertEquals(
+            "owner/tripper-sync",
+            com.example.data.update.GitHubUpdateRepository.normalizeRepositorySlug("owner/tripper-sync")
+        )
+        assertEquals(
+            null,
+            com.example.data.update.GitHubUpdateRepository.normalizeRepositorySlug("owner/../evil")
+        )
+        assertEquals(
+            null,
+            com.example.data.update.GitHubUpdateRepository.normalizeRepositorySlug("https://evil.example.com/a/b")
+        )
+
+        assertTrue(
+            com.example.data.update.GitHubUpdateRepository.isTrustedGitHubUrl(
+                "https://github.com/owner/repo/releases/download/v1.1.0/TripperSync-v1.1.0-release.apk"
+            )
+        )
+        assertFalse(
+            com.example.data.update.GitHubUpdateRepository.isTrustedGitHubUrl(
+                "http://github.com/owner/repo/releases/download/v1.1.0/app.apk"
+            )
+        )
+        assertFalse(
+            com.example.data.update.GitHubUpdateRepository.isTrustedGitHubUrl(
+                "https://evil.example.com/app.apk"
+            )
+        )
+
+        assertTrue(com.example.data.update.GitHubUpdateRepository.isNewerVersion("v1.1.0", "1.0"))
+        assertTrue(com.example.data.update.GitHubUpdateRepository.isNewerVersion("2.0.0", "1.9.9"))
+        assertFalse(com.example.data.update.GitHubUpdateRepository.isNewerVersion("v1.0.0", "1.0"))
+        assertFalse(com.example.data.update.GitHubUpdateRepository.isNewerVersion("v0.9.5", "1.0"))
+
+        val fakeHash = "a".repeat(64)
+        val sums = "$fakeHash  TripperSync-v1.1.0-release.apk\n"
+        assertEquals(
+            fakeHash,
+            com.example.data.update.GitHubUpdateRepository.findExpectedSha256(
+                sums,
+                "TripperSync-v1.1.0-release.apk"
+            )
+        )
+    }
+
+    @Test
+    fun devicePermissionStateEvaluatesCoreReadiness() {
+        val missing = com.example.domain.model.DevicePermissionState(
+            hasBluetoothPermissions = false,
+            isBluetoothEnabled = true,
+            hasFineLocation = false,
+            hasCoarseLocation = false
+        )
+        assertFalse(missing.allCoreRidePermissionsGranted)
+        assertEquals(2, missing.missingCoreCount)
+
+        val ready = com.example.domain.model.DevicePermissionState(
+            hasBluetoothPermissions = true,
+            isBluetoothEnabled = true,
+            hasFineLocation = true,
+            hasCoarseLocation = true,
+            isLocationServicesEnabled = true
+        )
+        assertTrue(ready.allCoreRidePermissionsGranted)
+        assertTrue(ready.isReadyForBleScan)
+        assertEquals(0, ready.missingCoreCount)
+    }
 }

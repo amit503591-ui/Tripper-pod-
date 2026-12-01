@@ -23,4 +23,12 @@
     <string name="fgs_channel_desc">Maintains real-time Bluetooth turn-by-turn navigation sync with your Tripper Pod.</string>
     <string name="speed_alert_channel_name">Speed Limit Visual Alerts</string>
     <string name="speed_alert_channel_desc">Displays high-visibility visual warnings when GPS speed exceeds the road speed limit.</string>
+    <string name="permissions_sheet_title">Device Permissions Setup</string>
+    <string name="permissions_sheet_subtitle">Android requires Bluetooth and Location access to scan, pair, and stream navigation to your Tripper Pod.</string>
+    <string name="permissions_grant_all">Grant Required Permissions</string>
+    <string name="permissions_open_settings">Open App Settings</string>
+    <string name="updates_section_title">App Updates (GitHub Releases)</string>
+    <string name="updates_check_button">Check for Updates</string>
+    <string name="updates_download_install">Download &amp; Install APK</string>
+    <string name="updates_install_now">Install Downloaded APK</string>
 </resources>

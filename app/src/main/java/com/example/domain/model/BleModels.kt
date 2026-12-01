@@ -122,5 +122,6 @@ data class TripperPreferences(
     val syncClockWhenIdle: Boolean = true,
     val keepScreenOn: Boolean = true,
     val showAllBleDevices: Boolean = false,
+    val githubUpdateRepo: String = "",
     val recentDestinations: List<SavedDestination> = emptyList()
 )

@@ -108,6 +108,7 @@ class PreferencesRepository(private val appContext: Context) {
         val RECENT_DESTINATIONS = stringPreferencesKey("recent_destinations")
         val OFFLINE_CACHED_ROUTE = stringPreferencesKey("offline_cached_route")
         val TRIP_HISTORY_JSON = stringPreferencesKey("trip_history_json")
+        val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
     }
 
     val preferencesFlow: Flow<TripperPreferences> = appContext.tripperDataStore.data.map { prefs ->
@@ -141,6 +142,7 @@ class PreferencesRepository(private val appContext: Context) {
             syncClockWhenIdle = prefs[Keys.SYNC_CLOCK_IDLE] ?: true,
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
             showAllBleDevices = prefs[Keys.SHOW_ALL_BLE] ?: false,
+            githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO] ?: "",
             recentDestinations = decodeRecentDestinations(prefs[Keys.RECENT_DESTINATIONS].orEmpty())
         )
     }
@@ -232,6 +234,10 @@ class PreferencesRepository(private val appContext: Context) {
 
     suspend fun setShowAllBleDevices(enabled: Boolean) {
         appContext.tripperDataStore.edit { it[Keys.SHOW_ALL_BLE] = enabled }
+    }
+
+    suspend fun setGithubUpdateRepo(repoSlug: String) {
+        appContext.tripperDataStore.edit { it[Keys.GITHUB_UPDATE_REPO] = repoSlug.trim() }
     }
 
     suspend fun saveOfflineRoute(route: ActiveRoute) {
