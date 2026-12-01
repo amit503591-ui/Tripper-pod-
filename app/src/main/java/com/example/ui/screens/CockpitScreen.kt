@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -65,6 +66,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
@@ -80,6 +82,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -96,6 +99,8 @@ import com.example.R
 import com.example.data.routing.NavigationRepository
 import com.example.domain.model.ActiveRoute
 import com.example.domain.model.ActiveTripRecorderState
+import com.example.domain.model.AppUpdateState
+import com.example.domain.model.AppUpdateStatus
 import com.example.domain.model.BleConnectionState
 import com.example.domain.model.ClockTheme
 import com.example.domain.model.DevicePermissionState
@@ -129,6 +134,7 @@ fun CockpitScreen(
     podDisplay: PodDisplayState,
     bleState: BleConnectionState,
     permissionState: DevicePermissionState,
+    appUpdateState: AppUpdateState,
     gpsFix: GpsFix,
     activeRoute: ActiveRoute?,
     activeTripRecorder: ActiveTripRecorderState,
@@ -202,6 +208,56 @@ fun CockpitScreen(
                     permissionState = permissionState,
                     onOpenPermissionSheet = onOpenPermissionSheet
                 )
+            }
+
+            // One-tap GitHub Update Ready/Available Banner
+            val updateBannerTag = when (val st = appUpdateState.status) {
+                is AppUpdateStatus.UpdateAvailable -> "New GitHub Release ${st.release.tagName} available"
+                is AppUpdateStatus.ReadyToInstall -> "Release ${st.release.tagName} ready to install"
+                else -> null
+            }
+            if (updateBannerTag != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    color = PodMint.copy(alpha = 0.13f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, PodMint.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(onClick = onOpenPodBle)
+                        .testTag("cockpit_update_available_banner")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(
+                                imageVector = Icons.Filled.SystemUpdate,
+                                contentDescription = "App Update Available",
+                                tint = PodMint,
+                                modifier = Modifier.size(19.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = updateBannerTag,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = PodMint,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "UPDATE →",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = PodMint
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -700,43 +756,54 @@ private fun PodModeSwitcher(
     hasActiveNav: Boolean,
     onSelectMode: (PodMode) -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        val items = listOf(
+    val items = remember {
+        listOf(
             Triple(PodMode.CLOCK, "Clock", Icons.Filled.Schedule),
             Triple(PodMode.COMPASS, "Compass", Icons.Filled.Explore),
             Triple(PodMode.NAVIGATION, "Turn Nav", Icons.Filled.Navigation)
         )
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
         items.forEach { (mode, label, icon) ->
             val selected = currentMode == mode
             val enabled = mode != PodMode.NAVIGATION || hasActiveNav
+            val pillBg by animateColorAsState(
+                targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                animationSpec = tween(durationMillis = 200),
+                label = "mode_pill_bg"
+            )
+            val contentTint by animateColorAsState(
+                targetValue = when {
+                    selected -> MaterialTheme.colorScheme.onPrimary
+                    enabled -> MaterialTheme.colorScheme.onSurface
+                    else -> SteelDim.copy(alpha = 0.45f)
+                },
+                animationSpec = tween(durationMillis = 200),
+                label = "mode_pill_tint"
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(
-                        if (selected) MaterialTheme.colorScheme.primary else Color.Transparent
-                    )
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(pillBg)
                     .clickable(enabled = enabled) { onSelectMode(mode) }
-                    .padding(vertical = 10.dp)
                     .testTag("mode_tab_${mode.name.lowercase()}")
             ) {
                 Icon(
                     imageVector = icon,
                     contentDescription = label,
-                    tint = when {
-                        selected -> MaterialTheme.colorScheme.onPrimary
-                        enabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                        else -> SteelDim.copy(alpha = 0.45f)
-                    },
+                    tint = contentTint,
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
@@ -744,11 +811,7 @@ private fun PodModeSwitcher(
                     text = label,
                     style = MaterialTheme.typography.labelLarge,
                     fontSize = 13.sp,
-                    color = when {
-                        selected -> MaterialTheme.colorScheme.onPrimary
-                        enabled -> MaterialTheme.colorScheme.onSurface
-                        else -> SteelDim.copy(alpha = 0.45f)
-                    }
+                    color = contentTint
                 )
             }
         }

@@ -131,16 +131,20 @@ fun TripperPodDial(
     val isOverspeeding = showSpeedLimit && speedAlertEnabled &&
         displayState.isExceedingSpeedLimit(speedAlertToleranceKph)
 
-    val pulseTransition = rememberInfiniteTransition(label = "overspeed_pulse")
-    val overspeedPulse by pulseTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 520, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "overspeed_alpha"
-    )
+    val overspeedPulse = if (isOverspeeding) {
+        val pulseTransition = rememberInfiniteTransition(label = "overspeed_pulse")
+        pulseTransition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 520, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "overspeed_alpha"
+        ).value
+    } else {
+        0f
+    }
 
     val animatedProgress by animateFloatAsState(
         targetValue = if (displayState.podMode == PodMode.NAVIGATION && displayState.isNavigating) {

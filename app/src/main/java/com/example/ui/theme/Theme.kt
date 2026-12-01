@@ -6,6 +6,7 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.NightDisplayMode
@@ -113,15 +114,17 @@ fun TripperSyncTheme(
     nightMode: NightDisplayMode = NightDisplayMode.COCKPIT_DARK,
     content: @Composable () -> Unit
 ) {
-    val resolvedMode = if (nightMode == NightDisplayMode.AUTO_DUSK) {
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        when {
-            hour in 6..17 -> NightDisplayMode.DAYLIGHT
-            hour in 18..20 -> NightDisplayMode.COCKPIT_DARK
-            else -> NightDisplayMode.STEALTH_NIGHT
+    val resolvedMode = remember(nightMode) {
+        if (nightMode == NightDisplayMode.AUTO_DUSK) {
+            val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            when {
+                hour in 6..17 -> NightDisplayMode.DAYLIGHT
+                hour in 18..20 -> NightDisplayMode.COCKPIT_DARK
+                else -> NightDisplayMode.STEALTH_NIGHT
+            }
+        } else {
+            nightMode
         }
-    } else {
-        nightMode
     }
 
     val colorScheme = when (resolvedMode) {

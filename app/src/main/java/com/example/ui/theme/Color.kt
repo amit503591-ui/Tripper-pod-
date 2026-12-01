@@ -2,12 +2,12 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Heritage Instrument Cluster — Matte Obsidian, Brushed Copper-Amber, Signal Crimson, Pod Cyan-Mint
-val ObsidianBg = Color(0xFF0C0E12)
-val ObsidianSurface = Color(0xFF14181F)
-val ObsidianSurfaceElevated = Color(0xFF1D232D)
-val ObsidianSurfaceHigh = Color(0xFF262E3B)
-val MachinedBorder = Color(0xFF323C4C)
+// Heritage Instrument Cluster — Deep OLED Obsidian, Brushed Copper-Amber, Signal Crimson, Pod Cyan-Mint
+val ObsidianBg = Color(0xFF090B0F)
+val ObsidianSurface = Color(0xFF11151C)
+val ObsidianSurfaceElevated = Color(0xFF181E28)
+val ObsidianSurfaceHigh = Color(0xFF222A38)
+val MachinedBorder = Color(0xFF2C3647)
 
 val CopperAmber = Color(0xFFF29F3D)
 val CopperAmberDeep = Color(0xFFB56B15)
