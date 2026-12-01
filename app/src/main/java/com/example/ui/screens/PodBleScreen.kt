@@ -22,15 +22,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
-import androidx.compose.material.icons.filled.BluetoothSearching
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material3.AlertDialog
@@ -236,7 +236,7 @@ fun PodBleScreen(
                                 modifier = Modifier.weight(1f).height(48.dp).testTag("ble_scan_toggle_button")
                             ) {
                                 Icon(
-                                    if (bleState.isScanning) Icons.Filled.BluetoothSearching else Icons.Filled.Bluetooth,
+                                    if (bleState.isScanning) Icons.AutoMirrored.Filled.BluetoothSearching else Icons.Filled.Bluetooth,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -310,7 +310,7 @@ fun PodBleScreen(
                                             if (isBridgeConnected) "Active · Listening for Google Maps, Mappls, Waze, Calls & Media"
                                             else "Granted · Ready when maps or calls start"
                                         } else {
-                                            "Grant Notification Access to mirror Google Maps/Mappls/Waze (online & offline) and show Caller Name + Answer HUD"
+                                            "Grant Notification Access to mirror Google Maps/Mappls/Waze (online & offline) and show Caller Name + Answer HUD. On Android 13+ sideloaded APKs, enable App Info → ⋮ → Allow restricted settings first."
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -630,7 +630,7 @@ private fun ConnectedPodCard(
                     onClick = onSendTestPulse,
                     modifier = Modifier.weight(1f).height(48.dp).testTag("send_turn_pulse_button")
                 ) {
-                    Icon(Icons.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(5.dp))
                     Text("Turn Pulse", fontSize = 13.sp)
                 }

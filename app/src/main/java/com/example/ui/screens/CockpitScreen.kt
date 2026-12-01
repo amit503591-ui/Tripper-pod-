@@ -28,6 +28,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.BatteryUnknown
+import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Battery2Bar
@@ -36,10 +38,8 @@ import androidx.compose.material.icons.filled.Battery6Bar
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatteryFull
-import androidx.compose.material.icons.filled.BatteryUnknown
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.BluetoothDisabled
-import androidx.compose.material.icons.filled.BluetoothSearching
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.DarkMode
@@ -340,7 +340,7 @@ private fun CockpitStatusHeader(
         }
         val bleIcon = when {
             bleState.isConnected -> Icons.Filled.BluetoothConnected
-            bleState.isWaitingForBike || bleState.isScanning -> Icons.Filled.BluetoothSearching
+            bleState.isWaitingForBike || bleState.isScanning -> Icons.AutoMirrored.Filled.BluetoothSearching
             else -> Icons.Filled.BluetoothDisabled
         }
         val bleLabel = when {
@@ -466,7 +466,7 @@ private fun PodBatteryMonitorStrip(
         else -> PodMint
     }
     val batteryIcon = when {
-        !bleState.isConnected || pct == null -> Icons.Filled.BatteryUnknown
+        !bleState.isConnected || pct == null -> Icons.AutoMirrored.Filled.BatteryUnknown
         bleState.isPodBatteryCharging -> Icons.Filled.BatteryChargingFull
         pct <= 20 -> Icons.Filled.BatteryAlert
         pct <= 45 -> Icons.Filled.Battery2Bar

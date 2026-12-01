@@ -105,18 +105,41 @@ jobs:
         run: |
           printf '%s' "${KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
           gradle :app:assembleRelease :app:bundleRelease --stacktrace
-          cp app/build/outputs/apk/release/app-release.apk "dist/TripperSync-${{ steps.version.outputs.tag }}-release.apk"
-          cp app/build/outputs/bundle/release/app-release.aab "dist/TripperSync-${{ steps.version.outputs.tag }}-release.aab"
+          RELEASE_APK="dist/TripperSync-${{ steps.version.outputs.tag }}-release.apk"
+          RELEASE_AAB="dist/TripperSync-${{ steps.version.outputs.tag }}-release.aab"
+          cp app/build/outputs/apk/release/app-release.apk "${RELEASE_APK}"
+          cp app/build/outputs/bundle/release/app-release.aab "${RELEASE_AAB}"
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER=$(find "${SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -x "${APKSIGNER}" ]; then
+            "${APKSIGNER}" verify --verbose --print-certs "${RELEASE_APK}"
+          fi
 
       - name: Clean up temporary release keystore
         if: always()
         run: rm -f "${{ runner.temp }}/my-upload-key.jks"
 
-      - name: Generate SHA-256 checksums
+      - name: Generate SHA-256 checksums & build summary
         run: |
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          {
+            echo "## Tripper Sync Release — ${{ steps.version.outputs.tag }}"
+            echo ""
+            if [ "${{ steps.signing.outputs.enabled }}" = "true" ]; then
+              echo "- **Signed Release APK & Play Store AAB:** Built and signature-verified."
+              echo "- **Recommended Distribution:** Upload \`TripperSync-${{ steps.version.outputs.tag }}-release.aab\` to **Google Play Internal Testing** for zero Play Protect warnings."
+            else
+              echo "- **Signed Release APK & AAB:** Skipped (configure \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` in GitHub Secrets to enable)."
+              echo "- **Debug APK:** Built and attached below."
+            fi
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

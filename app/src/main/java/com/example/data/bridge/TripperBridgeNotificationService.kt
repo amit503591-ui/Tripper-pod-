@@ -121,8 +121,10 @@ class TripperBridgeNotificationService : NotificationListenerService() {
         if (combined.isBlank()) return null
 
         // Ignore generic non-navigation promo notifications from Maps/Waze
+        val isNavCategory = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            notification.category == Notification.CATEGORY_NAVIGATION
         val looksLikeNav = notification.flags and Notification.FLAG_ONGOING_EVENT != 0 ||
-            notification.category == Notification.CATEGORY_NAVIGATION ||
+            isNavCategory ||
             DISTANCE_REGEX.containsMatchIn(combined)
         if (!looksLikeNav) return null
 
