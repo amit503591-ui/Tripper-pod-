@@ -210,10 +210,9 @@ fun CockpitScreen(
                 )
             }
 
-            // One-tap GitHub Update Ready/Available Banner
+            // One-tap GitHub Update Available Banner
             val updateBannerTag = when (val st = appUpdateState.status) {
-                is AppUpdateStatus.UpdateAvailable -> "New GitHub Release ${st.release.tagName} available"
-                is AppUpdateStatus.ReadyToInstall -> "Release ${st.release.tagName} ready to install"
+                is AppUpdateStatus.UpdateAvailable -> "New Signed Release ${st.release.tagName} available"
                 else -> null
             }
             if (updateBannerTag != null) {

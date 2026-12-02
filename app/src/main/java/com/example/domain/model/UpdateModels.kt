@@ -10,7 +10,6 @@ data class DevicePermissionState(
     val hasCoarseLocation: Boolean = false,
     val isLocationServicesEnabled: Boolean = false,
     val hasNotificationPermission: Boolean = true,
-    val hasInstallUnknownAppsPermission: Boolean = true,
     val androidApiLevel: Int = 0
 ) {
     val hasAnyLocationPermission: Boolean
@@ -35,7 +34,7 @@ data class GitHubReleaseInfo(
     val apkName: String,
     val apkDownloadUrl: String,
     val apkSizeBytes: Long,
-    val checksumsUrl: String? = null
+    val expectedSha256: String? = null
 )
 
 sealed interface AppUpdateStatus {
@@ -43,20 +42,6 @@ sealed interface AppUpdateStatus {
     data object Checking : AppUpdateStatus
     data class UpToDate(val latestTag: String) : AppUpdateStatus
     data class UpdateAvailable(val release: GitHubReleaseInfo) : AppUpdateStatus
-    data class Downloading(
-        val release: GitHubReleaseInfo,
-        val bytesDownloaded: Long,
-        val totalBytes: Long
-    ) : AppUpdateStatus {
-        val progressFraction: Float
-            get() = if (totalBytes > 0L) (bytesDownloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-    }
-    data class Verifying(val release: GitHubReleaseInfo) : AppUpdateStatus
-    data class ReadyToInstall(
-        val release: GitHubReleaseInfo,
-        val localApkPath: String,
-        val sha256Verified: Boolean
-    ) : AppUpdateStatus
     data class Error(val message: String) : AppUpdateStatus
 }
 

@@ -66,7 +66,6 @@ import com.example.domain.model.BleConnectionState
 import com.example.domain.model.ClockTheme
 import com.example.domain.model.DevicePermissionState
 import com.example.domain.model.EtaDisplayMode
-import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.NightDisplayMode
 import com.example.domain.model.PodDialTheme
 import com.example.domain.model.ScannedPodDevice
@@ -128,11 +127,7 @@ fun PodBleScreen(
     onSaveCustomUuids: (String, String) -> Unit,
     onSaveGithubUpdateRepo: (String) -> Unit,
     onCheckForUpdates: (String) -> Unit,
-    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
-    onCancelUpdateDownload: () -> Unit,
-    onInstallDownloadedApk: (String) -> Unit,
-    onOpenInstallPermissionSettings: () -> Unit,
-    onOpenGitHubReleasePage: (String) -> Unit
+    onOpenGitHubUrl: (String) -> Unit
 ) {
     var showUuidDialog by remember { mutableStateOf(false) }
     var showPacketLog by remember { mutableStateOf(false) }
@@ -534,18 +529,13 @@ fun PodBleScreen(
                 }
             }
 
-            // Direct GitHub Releases App Updater Section
+            // Play-Protect-compliant GitHub Releases App Update Checker
             item {
                 AppUpdateSection(
                     updateState = appUpdateState,
-                    canInstallUnknownApps = permissionState.hasInstallUnknownAppsPermission,
                     onSaveRepository = onSaveGithubUpdateRepo,
                     onCheckForUpdates = onCheckForUpdates,
-                    onDownloadUpdate = onDownloadUpdate,
-                    onCancelDownload = onCancelUpdateDownload,
-                    onInstallDownloadedApk = onInstallDownloadedApk,
-                    onOpenInstallPermissionSettings = onOpenInstallPermissionSettings,
-                    onOpenReleasePage = onOpenGitHubReleasePage
+                    onOpenGitHubUrl = onOpenGitHubUrl
                 )
             }
 

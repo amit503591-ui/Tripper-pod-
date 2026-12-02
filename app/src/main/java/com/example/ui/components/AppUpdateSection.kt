@@ -16,7 +16,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -24,7 +23,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -56,20 +54,16 @@ import com.example.ui.theme.SignalCrimson
 import java.util.Locale
 
 /**
- * Self-contained GitHub Releases APK updater card for checking the latest release,
- * downloading the APK with progress & SHA-256 verification, and launching the Android installer.
+ * Play-Protect-compliant GitHub Releases update checker card.
+ * Checks the latest signed GitHub Release over HTTPS and opens verified GitHub release/APK links
+ * in the system browser (no REQUEST_INSTALL_PACKAGES permission required).
  */
 @Composable
 fun AppUpdateSection(
     updateState: AppUpdateState,
-    canInstallUnknownApps: Boolean,
     onSaveRepository: (String) -> Unit,
     onCheckForUpdates: (String) -> Unit,
-    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
-    onCancelDownload: () -> Unit,
-    onInstallDownloadedApk: (String) -> Unit,
-    onOpenInstallPermissionSettings: () -> Unit,
-    onOpenReleasePage: (String) -> Unit,
+    onOpenGitHubUrl: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var repoInput by remember { mutableStateOf(updateState.repositorySlug) }
@@ -81,9 +75,7 @@ fun AppUpdateSection(
     }
 
     val status = updateState.status
-    val isBusy = status is AppUpdateStatus.Checking ||
-        status is AppUpdateStatus.Downloading ||
-        status is AppUpdateStatus.Verifying
+    val isChecking = status is AppUpdateStatus.Checking
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -93,8 +85,7 @@ fun AppUpdateSection(
             .border(
                 width = 1.dp,
                 color = when (status) {
-                    is AppUpdateStatus.UpdateAvailable,
-                    is AppUpdateStatus.ReadyToInstall -> PodMint.copy(alpha = 0.65f)
+                    is AppUpdateStatus.UpdateAvailable -> PodMint.copy(alpha = 0.65f)
                     is AppUpdateStatus.Error -> SignalCrimson.copy(alpha = 0.55f)
                     else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
                 },
@@ -139,9 +130,9 @@ fun AppUpdateSection(
                 label = { Text("GitHub Repository (owner/repo)") },
                 placeholder = { Text("e.g. username/tripper-sync") },
                 singleLine = true,
-                enabled = !isBusy,
+                enabled = !isChecking,
                 supportingText = {
-                    Text("Checks latest published GitHub Release APK and verifies SHA256SUMS.txt when available.")
+                    Text("Checks latest signed GitHub Release APK and opens verified GitHub links in your browser.")
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -150,42 +141,34 @@ fun AppUpdateSection(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Button(
+                onClick = {
+                    onSaveRepository(repoInput)
+                    onCheckForUpdates(repoInput)
+                },
+                enabled = !isChecking && repoInput.isNotBlank(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("check_updates_button")
             ) {
-                Button(
-                    onClick = {
-                        onSaveRepository(repoInput)
-                        onCheckForUpdates(repoInput)
-                    },
-                    enabled = !isBusy && repoInput.isNotBlank(),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("check_updates_button")
-                ) {
-                    if (status is AppUpdateStatus.Checking) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Checking GitHub…")
-                    } else {
-                        Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.updates_check_button))
-                    }
+                if (isChecking) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Checking GitHub…")
+                } else {
+                    Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.updates_check_button))
                 }
             }
 
-            // Dynamic Status Feedback Area
             when (status) {
-                AppUpdateStatus.Idle -> Unit
-
-                AppUpdateStatus.Checking -> Unit
+                AppUpdateStatus.Idle, AppUpdateStatus.Checking -> Unit
 
                 is AppUpdateStatus.UpToDate -> {
                     Spacer(modifier = Modifier.height(12.dp))
@@ -221,13 +204,13 @@ fun AppUpdateSection(
 
                     ReleaseDetailsBanner(
                         release = status.release,
-                        onOpenReleasePage = onOpenReleasePage
+                        onOpenReleasePage = onOpenGitHubUrl
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Button(
-                        onClick = { onDownloadUpdate(status.release) },
+                        onClick = { onOpenGitHubUrl(status.release.apkDownloadUrl) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
@@ -235,150 +218,7 @@ fun AppUpdateSection(
                     ) {
                         Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("${stringResource(R.string.updates_download_install)} (${formatBytes(status.release.apkSizeBytes)})")
-                    }
-                }
-
-                is AppUpdateStatus.Downloading -> {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                            .padding(12.dp)
-                            .testTag("update_downloading_card")
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Downloading ${status.release.apkName}…",
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "${(status.progressFraction * 100).toInt()}%",
-                                fontFamily = JetBrainsMonoFamily,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = CopperAmber
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { status.progressFraction },
-                            modifier = Modifier.fillMaxWidth(),
-                            color = CopperAmber
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "${formatBytes(status.bytesDownloaded)} / ${formatBytes(status.totalBytes)}",
-                                fontFamily = JetBrainsMonoFamily,
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            OutlinedButton(
-                                onClick = onCancelDownload,
-                                modifier = Modifier.height(48.dp).testTag("cancel_download_button")
-                            ) {
-                                Text("Cancel")
-                            }
-                        }
-                    }
-                }
-
-                is AppUpdateStatus.Verifying -> {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                            .padding(12.dp)
-                    ) {
-                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "Verifying APK integrity for ${status.release.tagName}…",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
-
-                is AppUpdateStatus.ReadyToInstall -> {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(PodMint.copy(alpha = 0.12f))
-                            .border(1.dp, PodMint.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                            .padding(12.dp)
-                            .testTag("update_ready_install_card")
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = if (status.sha256Verified) Icons.Filled.VerifiedUser else Icons.Filled.CheckCircle,
-                                contentDescription = "APK Ready",
-                                tint = PodMint,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = if (status.sha256Verified) {
-                                    "${status.release.tagName} downloaded & SHA-256 verified"
-                                } else {
-                                    "${status.release.tagName} downloaded and ready to install"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                color = PodMint
-                            )
-                        }
-
-                        if (!canInstallUnknownApps) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Android requires enabling \"Allow from this source\" for Tripper Sync before installing updates directly from GitHub.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Button(
-                            onClick = {
-                                if (canInstallUnknownApps) {
-                                    onInstallDownloadedApk(status.localApkPath)
-                                } else {
-                                    onOpenInstallPermissionSettings()
-                                }
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("install_downloaded_apk_button")
-                        ) {
-                            Icon(Icons.Filled.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                if (canInstallUnknownApps) {
-                                    stringResource(R.string.updates_install_now)
-                                } else {
-                                    "Allow App Installs & Continue"
-                                }
-                            )
-                        }
+                        Text("${stringResource(R.string.updates_download_apk)} (${formatBytes(status.release.apkSizeBytes)})")
                     }
                 }
 
@@ -431,7 +271,7 @@ private fun ReleaseDetailsBanner(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "NEW RELEASE · ${release.tagName}",
+                    text = "SIGNED RELEASE · ${release.tagName}",
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -458,6 +298,24 @@ private fun ReleaseDetailsBanner(
             fontSize = 10.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        if (!release.expectedSha256.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Filled.VerifiedUser,
+                    contentDescription = "SHA-256 Published",
+                    tint = PodMint,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "SHA-256: ${release.expectedSha256.take(16)}…",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    color = PodMint
+                )
+            }
+        }
         if (release.releaseNotes.isNotBlank()) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(

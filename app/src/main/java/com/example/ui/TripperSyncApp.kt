@@ -276,8 +276,7 @@ fun TripperSyncApp(
         }
     }
 
-    val hasUpdateBadge = appUpdateState.status is AppUpdateStatus.UpdateAvailable ||
-        appUpdateState.status is AppUpdateStatus.ReadyToInstall
+    val hasUpdateBadge = appUpdateState.status is AppUpdateStatus.UpdateAvailable
     val needsPermissionBadge = !permissionState.allCoreRidePermissionsGranted
 
     TripperSyncTheme(nightMode = preferences.nightDisplayMode) {
@@ -567,11 +566,7 @@ fun TripperSyncApp(
                                     onSaveCustomUuids = viewModel::saveCustomUuids,
                                     onSaveGithubUpdateRepo = viewModel::saveGithubUpdateRepo,
                                     onCheckForUpdates = viewModel::checkForGitHubUpdates,
-                                    onDownloadUpdate = viewModel::downloadAndInstallGitHubUpdate,
-                                    onCancelUpdateDownload = viewModel::cancelUpdateDownload,
-                                    onInstallDownloadedApk = viewModel::installDownloadedApk,
-                                    onOpenInstallPermissionSettings = viewModel::openUnknownSourcesInstallSettings,
-                                    onOpenGitHubReleasePage = viewModel::openGitHubReleaseUrl
+                                    onOpenGitHubUrl = viewModel::openGitHubReleaseUrl
                                 )
                             }
                         }

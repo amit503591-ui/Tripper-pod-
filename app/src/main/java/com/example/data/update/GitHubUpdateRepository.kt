@@ -1,26 +1,15 @@
 package com.example.data.update
 
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.os.Build
-import android.provider.Settings
-import androidx.core.content.FileProvider
 import com.example.domain.model.GitHubReleaseInfo
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
-import java.io.FileOutputStream
 import java.net.URI
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.coroutineContext
 
 @JsonClass(generateAdapter = true)
 internal data class GitHubReleaseAssetDto(
@@ -48,20 +37,17 @@ sealed interface ReleaseCheckResult {
     data class Failure(val message: String) : ReleaseCheckResult
 }
 
-data class ApkDownloadResult(
-    val apkFile: File,
-    val sha256Verified: Boolean
-)
-
 /**
- * Checks GitHub Releases for newer Tripper Sync APKs, validates download hosts and SHA-256 checksums,
- * and hands off verified APKs to Android's package installer via a scoped FileProvider.
+ * Play-Protect-compliant GitHub Releases update checker.
+ * Queries the GitHub Releases API over HTTPS, verifies release URLs strictly against official
+ * GitHub hosts, reads optional SHA256SUMS.txt metadata, and opens the trusted release link in
+ * the device browser via standard ACTION_VIEW (no REQUEST_INSTALL_PACKAGES or in-app DCL).
  */
-class GitHubUpdateRepository(private val appContext: Context) {
+class GitHubUpdateRepository {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -77,8 +63,6 @@ class GitHubUpdateRepository(private val appContext: Context) {
             "release-assets.githubusercontent.com",
             "github-releases.githubusercontent.com"
         )
-        private const val UPDATE_CACHE_SUBDIR = "updates"
-        private const val LOCAL_APK_FILENAME = "tripper-sync-update.apk"
 
         /**
          * Normalizes a user-provided GitHub repository identifier (either `owner/repo` or
@@ -97,7 +81,7 @@ class GitHubUpdateRepository(private val appContext: Context) {
         }
 
         /**
-         * Ensures download URLs use HTTPS and resolve strictly to official GitHub release hosts.
+         * Ensures external release URLs use HTTPS and resolve strictly to official GitHub hosts.
          */
         fun isTrustedGitHubUrl(url: String): Boolean {
             val parsed = runCatching { URI(url.trim()) }.getOrNull() ?: return false
@@ -157,47 +141,6 @@ class GitHubUpdateRepository(private val appContext: Context) {
         }
     }
 
-    fun canRequestPackageInstalls(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            appContext.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
-    }
-
-    fun createUnknownSourcesSettingsIntent(): Intent {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${appContext.packageName}")
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        } else {
-            Intent(Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-    }
-
-    fun launchApkInstaller(apkFile: File): Result<Unit> {
-        return runCatching {
-            val updatesDir = File(appContext.cacheDir, UPDATE_CACHE_SUBDIR).canonicalFile
-            val canonicalApk = apkFile.canonicalFile
-            require(canonicalApk.path.startsWith(updatesDir.path + File.separator)) {
-                "Refusing to install APK outside isolated updates cache"
-            }
-            require(canonicalApk.exists() && canonicalApk.length() > 0L) {
-                "Downloaded APK file is missing or empty"
-            }
-
-            val authority = "${appContext.packageName}.fileprovider"
-            val contentUri = FileProvider.getUriForFile(appContext, authority, canonicalApk)
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            appContext.startActivity(intent)
-        }
-    }
-
     suspend fun fetchLatestRelease(
         rawRepositorySlug: String,
         currentVersionName: String
@@ -239,16 +182,22 @@ class GitHubUpdateRepository(private val appContext: Context) {
                         isTrustedGitHubUrl(asset.browserDownloadUrl)
                 }
 
-                val selectedApk = apkAssets.firstOrNull { it.name.contains("release", ignoreCase = true) }
-                    ?: apkAssets.firstOrNull()
+                // Prefer signed release APKs over any other APK assets
+                val selectedApk = apkAssets.firstOrNull {
+                    it.name.contains("release", ignoreCase = true) &&
+                        !it.name.contains("debug", ignoreCase = true)
+                } ?: apkAssets.firstOrNull {
+                    !it.name.contains("debug", ignoreCase = true)
+                } ?: apkAssets.firstOrNull()
                     ?: return@withContext ReleaseCheckResult.Failure(
-                        "Latest release (${dto.tagName}) does not include an .apk asset."
+                        "Latest release (${dto.tagName}) does not include a signed release .apk asset."
                     )
 
                 val checksumAsset = dto.assets.firstOrNull { asset ->
                     asset.name.equals("SHA256SUMS.txt", ignoreCase = true) &&
                         isTrustedGitHubUrl(asset.browserDownloadUrl)
                 }
+                val expectedSha = checksumAsset?.let { fetchExpectedChecksum(it.browserDownloadUrl, selectedApk.name) }
 
                 val tag = dto.tagName.ifBlank { "latest" }
                 if (!isNewerVersion(tag, currentVersionName)) {
@@ -260,12 +209,13 @@ class GitHubUpdateRepository(private val appContext: Context) {
                         tagName = tag,
                         releaseName = dto.name?.takeIf { it.isNotBlank() } ?: "Tripper Sync $tag",
                         releaseNotes = dto.body?.trim().orEmpty(),
-                        htmlUrl = dto.htmlUrl.orEmpty().takeIf { isTrustedGitHubUrl(it) } ?: "https://github.com/$slug/releases",
+                        htmlUrl = dto.htmlUrl.orEmpty().takeIf { isTrustedGitHubUrl(it) }
+                            ?: "https://github.com/$slug/releases/latest",
                         publishedAt = dto.publishedAt.orEmpty(),
                         apkName = selectedApk.name,
                         apkDownloadUrl = selectedApk.browserDownloadUrl,
                         apkSizeBytes = selectedApk.size,
-                        checksumsUrl = checksumAsset?.browserDownloadUrl
+                        expectedSha256 = expectedSha
                     )
                 )
             }
@@ -274,90 +224,16 @@ class GitHubUpdateRepository(private val appContext: Context) {
         }
     }
 
-    suspend fun downloadAndVerifyApk(
-        release: GitHubReleaseInfo,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
-        onVerifying: () -> Unit = {}
-    ): Result<ApkDownloadResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            require(isTrustedGitHubUrl(release.apkDownloadUrl)) {
-                "Blocked untrusted APK download host"
-            }
-
-            val updatesDir = File(appContext.cacheDir, UPDATE_CACHE_SUBDIR).apply { mkdirs() }
-            val tempFile = File(updatesDir, "$LOCAL_APK_FILENAME.part")
-            val finalFile = File(updatesDir, LOCAL_APK_FILENAME)
-            if (tempFile.exists()) tempFile.delete()
-
-            val request = Request.Builder()
-                .url(release.apkDownloadUrl)
-                .header("Accept", "application/octet-stream")
+    private fun fetchExpectedChecksum(checksumsUrl: String, targetFileName: String): String? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(checksumsUrl)
                 .header("User-Agent", "TripperSync-Android-Updater")
                 .build()
-
-            val digest = MessageDigest.getInstance("SHA-256")
-
-            client.newCall(request).execute().use { response ->
-                require(response.isSuccessful) {
-                    "APK download failed with HTTP ${response.code}"
-                }
-                val finalHost = response.request.url.host.lowercase()
-                require(finalHost in ALLOWED_GITHUB_HOSTS && response.request.url.isHttps) {
-                    "Redirected to untrusted download host: $finalHost"
-                }
-
-                val responseBody = response.body ?: error("Empty APK response body")
-                val totalBytes = responseBody.contentLength().takeIf { it > 0L } ?: release.apkSizeBytes
-                var downloaded = 0L
-                val buffer = ByteArray(16 * 1024)
-
-                responseBody.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            downloaded += read
-                            onProgress(downloaded, totalBytes)
-                        }
-                        output.flush()
-                    }
-                }
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                findExpectedSha256(resp.body?.string().orEmpty(), targetFileName)
             }
-
-            onVerifying()
-            val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-            var verified = false
-
-            val checksumsUrl = release.checksumsUrl
-            if (!checksumsUrl.isNullOrBlank() && isTrustedGitHubUrl(checksumsUrl)) {
-                val checksumReq = Request.Builder()
-                    .url(checksumsUrl)
-                    .header("User-Agent", "TripperSync-Android-Updater")
-                    .build()
-                client.newCall(checksumReq).execute().use { csResp ->
-                    if (csResp.isSuccessful) {
-                        val csText = csResp.body?.string().orEmpty()
-                        val expected = findExpectedSha256(csText, release.apkName)
-                        if (expected != null) {
-                            if (!expected.equals(actualSha256, ignoreCase = true)) {
-                                tempFile.delete()
-                                error("SHA-256 verification failed. The downloaded APK may be corrupted.")
-                            }
-                            verified = true
-                        }
-                    }
-                }
-            }
-
-            if (finalFile.exists()) finalFile.delete()
-            require(tempFile.renameTo(finalFile)) {
-                "Failed to finalize downloaded APK in cache"
-            }
-
-            ApkDownloadResult(apkFile = finalFile, sha256Verified = verified)
-        }
+        }.getOrNull()
     }
 }

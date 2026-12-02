@@ -36,7 +36,6 @@ import com.example.domain.model.EtaDisplayMode
 import com.example.domain.model.ExternalNavSource
 import com.example.domain.model.ExternalNavUpdate
 import com.example.domain.model.GeoPoint
-import com.example.domain.model.GitHubReleaseInfo
 import com.example.domain.model.GpsFix
 import com.example.domain.model.IncomingCallHud
 import com.example.domain.model.ManeuverType
@@ -51,9 +50,7 @@ import com.example.domain.model.SpeedLimitInfo
 import com.example.domain.model.TripHistoryRecord
 import com.example.domain.model.TripperPreferences
 import com.example.service.TripperSyncService
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -99,7 +96,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private val navigationRepo = NavigationRepository()
     private val speedLimitRepo = SpeedLimitRepository()
     private val prefsRepo = PreferencesRepository(appContext)
-    private val updateRepo = GitHubUpdateRepository(appContext)
+    private val updateRepo = GitHubUpdateRepository()
 
     val bleState: StateFlow<BleConnectionState> = bleManager.state
     val gpsFix: StateFlow<GpsFix> = locationTracker.gpsFix
@@ -174,7 +171,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private var lastSpeedAlertNotificationMs: Long = 0L
     private var searchJob: Job? = null
     private var originSearchJob: Job? = null
-    private var updateDownloadJob: Job? = null
 
     companion object {
         private const val STEP_ADVANCE_RADIUS_M = 30.0
@@ -615,7 +611,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             hasCoarseLocation = hasCoarse,
             isLocationServicesEnabled = locEnabled,
             hasNotificationPermission = hasNotif,
-            hasInstallUnknownAppsPermission = updateRepo.canRequestPackageInstalls(),
             androidApiLevel = Build.VERSION.SDK_INT
         )
     }
@@ -706,98 +701,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             }
-        }
-    }
-
-    fun downloadAndInstallGitHubUpdate(release: GitHubReleaseInfo) {
-        updateDownloadJob?.cancel()
-        updateDownloadJob = viewModelScope.launch {
-            _appUpdateState.update {
-                it.copy(
-                    status = AppUpdateStatus.Downloading(
-                        release = release,
-                        bytesDownloaded = 0L,
-                        totalBytes = release.apkSizeBytes
-                    )
-                )
-            }
-            var lastUiEmitMs = 0L
-            val result = updateRepo.downloadAndVerifyApk(
-                release = release,
-                onProgress = { downloaded, total ->
-                    val now = System.currentTimeMillis()
-                    if (now - lastUiEmitMs >= 120L || (total > 0L && downloaded >= total)) {
-                        lastUiEmitMs = now
-                        _appUpdateState.update {
-                            it.copy(
-                                status = AppUpdateStatus.Downloading(
-                                    release = release,
-                                    bytesDownloaded = downloaded,
-                                    totalBytes = total
-                                )
-                            )
-                        }
-                    }
-                },
-                onVerifying = {
-                    _appUpdateState.update { it.copy(status = AppUpdateStatus.Verifying(release)) }
-                }
-            )
-
-            result.onSuccess { downloaded ->
-                _permissionState.value = computePermissionState()
-                _appUpdateState.update {
-                    it.copy(
-                        status = AppUpdateStatus.ReadyToInstall(
-                            release = release,
-                            localApkPath = downloaded.apkFile.absolutePath,
-                            sha256Verified = downloaded.sha256Verified
-                        )
-                    )
-                }
-                if (updateRepo.canRequestPackageInstalls()) {
-                    installDownloadedApk(downloaded.apkFile.absolutePath)
-                } else {
-                    postNotice("APK downloaded — allow app installs from Tripper Sync to finish updating")
-                }
-            }.onFailure { err ->
-                if (err is CancellationException) {
-                    _appUpdateState.update { it.copy(status = AppUpdateStatus.UpdateAvailable(release)) }
-                    postNotice("Update download canceled")
-                } else {
-                    _appUpdateState.update {
-                        it.copy(
-                            status = AppUpdateStatus.Error(
-                                err.message ?: "Failed to download APK from GitHub."
-                            )
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    fun cancelUpdateDownload() {
-        updateDownloadJob?.cancel()
-        updateDownloadJob = null
-    }
-
-    fun installDownloadedApk(localApkPath: String) {
-        if (!updateRepo.canRequestPackageInstalls()) {
-            openUnknownSourcesInstallSettings()
-            return
-        }
-        val res = updateRepo.launchApkInstaller(File(localApkPath))
-        res.onFailure { err ->
-            postNotice(err.message ?: "Unable to launch Android package installer")
-        }
-    }
-
-    fun openUnknownSourcesInstallSettings() {
-        runCatching {
-            appContext.startActivity(updateRepo.createUnknownSourcesSettingsIntent())
-        }.onFailure {
-            openAppDetailsSettings()
         }
     }
 

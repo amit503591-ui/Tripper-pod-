@@ -1,4 +1,4 @@
-name: Android CI Build
+name: Android Signed Release CI
 
 on:
   push:
@@ -29,8 +29,8 @@ env:
   GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
 
 jobs:
-  build-and-test:
-    name: Test & Build Debug APK
+  build-signed-release:
+    name: Test, Audit & Build Signed Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -67,25 +67,44 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Prepare environment & debug signing keystore
+      - name: Prepare environment & release signing keystore
+        id: signing
         shell: bash
+        env:
+          SECRET_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           gradle --version
           touch .env
-          if [ -f "debug.keystore.base64" ]; then
-            tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore || rm -f debug.keystore
-          fi
-          if [ ! -s "debug.keystore" ] || ! keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
-            rm -f debug.keystore
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
+          KEYSTORE_FILE="${{ runner.temp }}/my-upload-key.jks"
+          rm -f "${KEYSTORE_FILE}"
+
+          if [ -n "${SECRET_KEYSTORE_BASE64}" ] && [ -n "${SECRET_STORE_PASSWORD}" ] && [ -n "${SECRET_KEY_PASSWORD}" ]; then
+            printf '%s' "${SECRET_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            echo "STORE_PASSWORD=${SECRET_STORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "mode=production" >> "${GITHUB_OUTPUT}"
+            echo "Configured production release signing keystore from GitHub Secrets."
+          else
+            EPHEMERAL_PASS="$(openssl rand -hex 16)"
+            echo "::add-mask::${EPHEMERAL_PASS}"
+            keytool -genkeypair -noprompt \
+              -keystore "${KEYSTORE_FILE}" \
+              -storetype PKCS12 \
+              -storepass "${EPHEMERAL_PASS}" \
+              -alias upload \
+              -keypass "${EPHEMERAL_PASS}" \
               -keyalg RSA \
               -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+              -validity 3650 \
+              -dname "CN=Tripper Sync Release CI,O=Tripper Sync,C=US"
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            echo "STORE_PASSWORD=${EPHEMERAL_PASS}" >> "${GITHUB_ENV}"
+            echo "KEY_PASSWORD=${EPHEMERAL_PASS}" >> "${GITHUB_ENV}"
+            echo "mode=ephemeral" >> "${GITHUB_OUTPUT}"
+            echo "::warning::Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Generated an ephemeral release keystore for this CI build. Configure those secrets for consistent update/Play Store signing."
           fi
 
       - name: Run host-side unit tests
@@ -97,32 +116,91 @@ jobs:
         continue-on-error: true
         run: gradle :app:testDebugUnitTest --tests "com.example.ExampleRobolectricTest" --no-daemon --no-configuration-cache --stacktrace
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
+      - name: Build compressed & signed Release APK (R8 minified)
+        run: gradle :app:assembleRelease --no-daemon --no-configuration-cache --stacktrace
 
-      - name: Write build summary
+      - name: Verify APK signature, non-debuggable flag & Google Play Protect compliance
         shell: bash
         run: |
-          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
-          if [ -f "${APK_PATH}" ]; then
-            APK_SIZE=$(du -h "${APK_PATH}" | cut -f1)
-            APK_SHA=$(sha256sum "${APK_PATH}" | cut -d' ' -f1)
-            {
-              echo "## Tripper Sync — Debug APK Build"
-              echo ""
-              echo "- **Artifact:** \`tripper-sync-debug-apk\`"
-              echo "- **File:** \`${APK_PATH}\`"
-              echo "- **Size:** ${APK_SIZE}"
-              echo "- **SHA-256:** \`${APK_SHA}\`"
-              echo "- **Min Android:** Android 7.0+ (optimized for Android 8.0+ / API 26–36)"
-            } >> "${GITHUB_STEP_SUMMARY}"
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "${APK_PATH}" ]; then
+            echo "::error::Expected signed release APK at ${APK_PATH}"
+            exit 1
           fi
 
-      - name: Upload Debug APK artifact
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER=$(find "${SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          AAPT2=$(find "${SDK_ROOT}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+
+          echo "=== Verifying Release APK Signature ==="
+          "${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}"
+
+          echo "=== Verifying Non-Debuggable Release Manifest ==="
+          BADGING=$("${AAPT2}" dump badging "${APK_PATH}")
+          if echo "${BADGING}" | grep -q "application-debuggable"; then
+            echo "::error::Release APK must NOT be debuggable!"
+            exit 1
+          fi
+
+          echo "=== Auditing Merged Permissions Against Google Play Protect Guidelines ==="
+          PERMS=$("${AAPT2}" dump permissions "${APK_PATH}")
+          echo "${PERMS}"
+
+          PROHIBITED_PERMS=(
+            "android.permission.REQUEST_INSTALL_PACKAGES"
+            "android.permission.QUERY_ALL_PACKAGES"
+            "android.permission.SYSTEM_ALERT_WINDOW"
+            "android.permission.READ_EXTERNAL_STORAGE"
+            "android.permission.WRITE_EXTERNAL_STORAGE"
+            "android.permission.MANAGE_EXTERNAL_STORAGE"
+            "android.permission.READ_MEDIA_IMAGES"
+            "android.permission.READ_MEDIA_VIDEO"
+            "android.permission.ACCESS_BACKGROUND_LOCATION"
+          )
+
+          for PERM in "${PROHIBITED_PERMS[@]}"; do
+            if echo "${PERMS}" | grep -q "${PERM}"; then
+              echo "::error::Play Protect policy violation: prohibited permission ${PERM} detected in Release APK!"
+              exit 1
+            fi
+          done
+          echo "Play Protect compliance & signature verification PASSED."
+
+      - name: Clean up temporary release keystore
+        if: always()
+        shell: bash
+        run: rm -f "${{ runner.temp }}/my-upload-key.jks"
+
+      - name: Package signed Release APK & write build summary
+        shell: bash
+        run: |
+          mkdir -p dist
+          RELEASE_APK="dist/TripperSync-release.apk"
+          cp app/build/outputs/apk/release/app-release.apk "${RELEASE_APK}"
+          (cd dist && sha256sum TripperSync-release.apk > SHA256SUMS.txt)
+
+          APK_SIZE=$(du -h "${RELEASE_APK}" | cut -f1)
+          APK_SHA=$(cut -d' ' -f1 dist/SHA256SUMS.txt)
+
+          {
+            echo "## Tripper Sync — Signed Release APK Build"
+            echo ""
+            echo "- **Build Type:** Signed Release (R8 code + resource shrinking enabled, non-debuggable)"
+            echo "- **Signing Mode:** \`${{ steps.signing.outputs.mode }}\`"
+            echo "- **Compressed APK Size:** ${APK_SIZE}"
+            echo "- **SHA-256:** \`${APK_SHA}\`"
+            echo "- **Play Protect Audit:** Passed (v2/v3 signed, non-debuggable, zero prohibited permissions)"
+            if [ "${{ steps.signing.outputs.mode }}" = "ephemeral" ]; then
+              echo ""
+              echo "> **Note:** Configure \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` in GitHub Repository Secrets so all builds share your permanent upload signing certificate."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Signed Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tripper-sync-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: tripper-sync-signed-release-apk
+          path: dist/
           if-no-files-found: error
           retention-days: 30
 
