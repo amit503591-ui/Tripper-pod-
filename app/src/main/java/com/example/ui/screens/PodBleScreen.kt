@@ -181,6 +181,9 @@ fun PodBleScreen(
                     onStartScan = onStartScan,
                     onStopScan = onStopScan,
                     onReconnectSaved = onReconnectSavedPod,
+                    onRetryTarget = { addr, name -> onConnectDevice(addr, name) },
+                    onPairTarget = { addr, name -> onPairAndConnectDevice(addr, name) },
+                    onOpenBluetoothSettings = onOpenBluetoothSettings,
                     onArmAutoReconnect = onArmAutoReconnect,
                     onDisconnect = onDisconnect,
                     onForgetSaved = onForgetSavedPod,
@@ -201,6 +204,7 @@ fun PodBleScreen(
                     ScannedDeviceRow(
                         device = device,
                         isCurrentlyConnected = bleState.isConnected && bleState.connectedDeviceAddress == device.address,
+                        isCurrentlyConnecting = bleState.isConnectingOrSyncing && bleState.connectedDeviceAddress == device.address,
                         onConnect = { onConnectDevice(device.address, device.name) },
                         onPairAndConnect = { onPairAndConnectDevice(device.address, device.name) }
                     )
@@ -215,6 +219,7 @@ fun PodBleScreen(
                     ScannedDeviceRow(
                         device = device,
                         isCurrentlyConnected = bleState.isConnected && bleState.connectedDeviceAddress == device.address,
+                        isCurrentlyConnecting = bleState.isConnectingOrSyncing && bleState.connectedDeviceAddress == device.address,
                         onConnect = { onConnectDevice(device.address, device.name) },
                         onPairAndConnect = { onPairAndConnectDevice(device.address, device.name) }
                     )
@@ -515,6 +520,9 @@ private fun PodHeroCard(
     onStartScan: () -> Unit,
     onStopScan: () -> Unit,
     onReconnectSaved: () -> Unit,
+    onRetryTarget: (String, String) -> Unit,
+    onPairTarget: (String, String) -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
     onArmAutoReconnect: () -> Unit,
     onDisconnect: () -> Unit,
     onForgetSaved: () -> Unit,
@@ -531,6 +539,7 @@ private fun PodHeroCard(
                 color = when {
                     bleState.isConnected -> PodMint.copy(alpha = 0.6f)
                     bleState.status == BleConnectionStatus.ERROR -> SignalCrimson.copy(alpha = 0.6f)
+                    bleState.isConnectingOrSyncing -> CopperAmber.copy(alpha = 0.55f)
                     else -> MaterialTheme.colorScheme.outlineVariant
                 },
                 shape = RoundedCornerShape(22.dp)
@@ -579,6 +588,7 @@ private fun PodHeroCard(
                             color = when {
                                 bleState.isConnected -> PodMint
                                 bleState.status == BleConnectionStatus.ERROR -> SignalCrimson
+                                bleState.isConnectingOrSyncing -> CopperAmber
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
                         )
@@ -600,6 +610,34 @@ private fun PodHeroCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = CopperAmber
                 )
+            } else if (bleState.status == BleConnectionStatus.ERROR) {
+                val targetAddr = bleState.connectedDeviceAddress?.takeIf { it.isNotBlank() }
+                    ?: preferences.savedPodAddress.takeIf { it.isNotBlank() }
+                val targetName = bleState.connectedDeviceName?.takeIf { it.isNotBlank() }
+                    ?: preferences.savedPodName.ifBlank { "Tripper Pod" }
+                if (targetAddr != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onPairTarget(targetAddr, targetName) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("hero_pair_pin_button")
+                        ) { Text("Pair (PIN)", fontSize = 12.sp) }
+                        OutlinedButton(
+                            onClick = { onRetryTarget(targetAddr, targetName) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("hero_retry_connect_button")
+                        ) { Text("Retry Link", fontSize = 12.sp) }
+                        OutlinedButton(
+                            onClick = onOpenBluetoothSettings,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.height(48.dp).testTag("hero_bt_settings_button")
+                        ) { Text("BT", fontSize = 12.sp) }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -632,6 +670,14 @@ private fun PodHeroCard(
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("disconnect_pod_button")
                 ) {
                     Text("Disconnect")
+                }
+            } else if (bleState.isConnectingOrSyncing) {
+                OutlinedButton(
+                    onClick = onDisconnect,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("cancel_connect_button")
+                ) {
+                    Text("Cancel Connection")
                 }
             } else {
                 Button(
@@ -753,6 +799,7 @@ private fun SectionLabel(text: String, color: Color) {
 private fun ScannedDeviceRow(
     device: ScannedPodDevice,
     isCurrentlyConnected: Boolean,
+    isCurrentlyConnecting: Boolean,
     onConnect: () -> Unit,
     onPairAndConnect: () -> Unit
 ) {
@@ -814,7 +861,7 @@ private fun ScannedDeviceRow(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = device.address,
+                        text = "${device.address} · ${device.deviceTypeLabel}",
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -833,7 +880,7 @@ private fun ScannedDeviceRow(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (!device.isBonded && !isCurrentlyConnected) {
+                if (!device.isBonded && !isCurrentlyConnected && !isCurrentlyConnecting) {
                     OutlinedButton(
                         onClick = onPairAndConnect,
                         shape = RoundedCornerShape(12.dp),
@@ -842,10 +889,19 @@ private fun ScannedDeviceRow(
                 }
                 Button(
                     onClick = onConnect,
-                    enabled = !isCurrentlyConnected,
+                    enabled = !isCurrentlyConnected && !isCurrentlyConnecting,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.height(48.dp)
-                ) { Text(if (isCurrentlyConnected) "Synced" else "Connect", fontSize = 12.sp) }
+                ) {
+                    Text(
+                        text = when {
+                            isCurrentlyConnected -> "Synced"
+                            isCurrentlyConnecting -> "Linking…"
+                            else -> "Connect"
+                        },
+                        fontSize = 12.sp
+                    )
+                }
             }
         }
     }

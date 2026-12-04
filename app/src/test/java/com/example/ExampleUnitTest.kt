@@ -284,4 +284,59 @@ class ExampleUnitTest {
         )
         assertEquals("You have arrived at Home.", arrivePhrase)
     }
+
+    @Test
+    fun bleConnectionStrategyEscalatesAcrossAttemptsAndDeviceTypes() {
+        val attempt1Le = com.example.data.ble.BleConnectionSupport.chooseConnectStrategy(
+            attemptNumber = 1,
+            deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE,
+            autoConnectOnIgnition = false
+        )
+        assertFalse(attempt1Le.autoConnect)
+        assertEquals(android.bluetooth.BluetoothDevice.TRANSPORT_LE, attempt1Le.transport)
+        assertEquals("Direct", attempt1Le.modeLabel)
+
+        val attempt2 = com.example.data.ble.BleConnectionSupport.chooseConnectStrategy(
+            attemptNumber = 2,
+            deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE,
+            autoConnectOnIgnition = false
+        )
+        assertTrue(attempt2.autoConnect)
+        assertEquals(android.bluetooth.BluetoothDevice.TRANSPORT_LE, attempt2.transport)
+        assertEquals("Auto-Sync", attempt2.modeLabel)
+
+        val attempt3 = com.example.data.ble.BleConnectionSupport.chooseConnectStrategy(
+            attemptNumber = 3,
+            deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE,
+            autoConnectOnIgnition = false
+        )
+        assertFalse(attempt3.autoConnect)
+        assertEquals(android.bluetooth.BluetoothDevice.TRANSPORT_AUTO, attempt3.transport)
+        assertEquals("Dual-Fallback", attempt3.modeLabel)
+
+        val dualAttempt1 = com.example.data.ble.BleConnectionSupport.chooseConnectStrategy(
+            attemptNumber = 1,
+            deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_DUAL,
+            autoConnectOnIgnition = false
+        )
+        assertEquals(android.bluetooth.BluetoothDevice.TRANSPORT_AUTO, dualAttempt1.transport)
+
+        val ignitionWait = com.example.data.ble.BleConnectionSupport.chooseConnectStrategy(
+            attemptNumber = 1,
+            deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE,
+            autoConnectOnIgnition = true
+        )
+        assertTrue(ignitionWait.autoConnect)
+        assertEquals(0L, ignitionWait.timeoutMs)
+
+        assertTrue(com.example.data.ble.BleConnectionSupport.isRetryableGattError(133))
+        assertTrue(com.example.data.ble.BleConnectionSupport.isRetryableGattError(8))
+        assertTrue(com.example.data.ble.BleConnectionSupport.isBondingRequiredError(5))
+        assertTrue(com.example.data.ble.BleConnectionSupport.isBondingRequiredError(15))
+        assertTrue(com.example.data.ble.BleConnectionSupport.isBondingRequiredError(137))
+        assertFalse(com.example.data.ble.BleConnectionSupport.isBondingRequiredError(133))
+        assertEquals("BLE", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE))
+        assertEquals("Dual", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_DUAL))
+        assertEquals("Classic", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC))
+    }
 }

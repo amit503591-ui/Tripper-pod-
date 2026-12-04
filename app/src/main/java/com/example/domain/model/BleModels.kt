@@ -22,6 +22,7 @@ data class ScannedPodDevice(
     val advertisedServiceUuids: List<String> = emptyList(),
     val isBonded: Boolean = false,
     val isSystemConnected: Boolean = false,
+    val deviceTypeLabel: String = "BLE",
     val lastSeenMs: Long = System.currentTimeMillis()
 )
 

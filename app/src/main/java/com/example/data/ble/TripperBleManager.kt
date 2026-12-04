@@ -39,29 +39,46 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Production Android BLE GATT Scanner, Bonding Manager & Ignition-On Reconnector
- * for Royal Enfield Tripper Pod (RE_DISP) and compatible BLE UART displays.
+ * for Royal Enfield Tripper Pod (RE_DISP) and compatible BLE navigation displays.
  *
- * Implements strict Android BLE GATT serialization:
- *   1. Radio settle delay after stopping scan / closing previous GATT (prevents GATT 133)
- *   2. Main-looper GATT invocations + connection timeout + automatic retry with cache refresh
- *   3. Full BluetoothDevice.ACTION_BOND_STATE_CHANGED tracking for 6-digit Tripper PIN pairing
- *   4. Sequential MTU -> discoverServices -> CCCD descriptor writes -> characteristic reads
- *   5. Already-bonded & OS-connected device surfacing (for Pods that stopped advertising)
+ * Key Android BLE reliability guarantees:
+ *  1. Preserves live BluetoothDevice handles from ScanResult / bondedDevices / GATT profile
+ *     so BLE Random/RPA address types are never lost via getRemoteDevice(mac).
+ *  2. Synchronously stops LE scan, cancels Classic discovery, and closes prior GATT on Main
+ *     thread before waiting for radio settle delay (prevents GATT 133 / 62 / 8).
+ *  3. Uses escalating 3-step connect strategy (Direct LE -> Auto-Sync LE -> Auto Transport)
+ *     via the widely compatible 4-arg connectGatt(context, autoConnect, cb, transport).
+ *  4. Runs discoverServices() FIRST after STATE_CONNECTED; optional MTU & CCCD setup run
+ *     sequentially AFTER connection is ready under a single GATT operation mutex.
+ *  5. Registers system Bluetooth BroadcastReceiver with RECEIVER_EXPORTED + polling watchdog
+ *     so 6-digit PIN bonding callbacks never get dropped on Android 13–16.
+ *  6. Serializes all GATT writes, reads, and descriptor writes through a single mutex queue.
  */
 class TripperBleManager(private val appContext: Context) {
+
+    private data class QueuedGattWrite(
+        val gatt: BluetoothGatt,
+        val characteristic: BluetoothGattCharacteristic,
+        val payload: ByteArray
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -73,21 +90,40 @@ class TripperBleManager(private val appContext: Context) {
     private val _state = MutableStateFlow(BleConnectionState())
     val state: StateFlow<BleConnectionState> = _state.asStateFlow()
 
+    /** Live BluetoothDevice cache preserving BLE public/random address types across scan -> connect. */
+    private val cachedDevices = ConcurrentHashMap<String, BluetoothDevice>()
+
+    @Volatile
     private var activeGatt: BluetoothGatt? = null
+    @Volatile
     private var txCharacteristic: BluetoothGattCharacteristic? = null
+    @Volatile
     private var batteryCharacteristic: BluetoothGattCharacteristic? = null
+    @Volatile
     private var telemetryNotifyCharacteristic: BluetoothGattCharacteristic? = null
 
     private var scanTimeoutJob: Job? = null
     private var connectJob: Job? = null
     private var connectTimeoutJob: Job? = null
-    private var mtuFallbackJob: Job? = null
+    private var bondWatchdogJob: Job? = null
+    private var postConnectSetupJob: Job? = null
     private var rssiPollJob: Job? = null
     private var batteryPollJob: Job? = null
     private var autoReconnectJob: Job? = null
 
+    private val gattOpMutex = Mutex()
+    private val writeChannel = Channel<QueuedGattWrite>(capacity = 32)
+    private var writePumpJob: Job? = null
+
+    @Volatile
+    private var pendingMtuOp: CompletableDeferred<Int>? = null
+    @Volatile
     private var pendingDescriptorOp: CompletableDeferred<Int>? = null
+    @Volatile
     private var pendingReadOp: CompletableDeferred<Int>? = null
+    @Volatile
+    private var pendingWriteOp: CompletableDeferred<Int>? = null
+
     private val serviceDiscoveryTriggered = AtomicBoolean(false)
 
     private var customServiceUuid: UUID? = null
@@ -105,49 +141,23 @@ class TripperBleManager(private val appContext: Context) {
     private var currentAttemptCount: Int = 0
     private var waitingForBondBeforeConnect: Boolean = false
     private var waitingForBondBeforeDiscovery: Boolean = false
+    private var autoBondTriedThisSession: Boolean = false
 
     private val discoveredMap = LinkedHashMap<String, ScannedPodDevice>()
     private val packetIdGen = AtomicLong(1L)
 
     companion object {
         private const val SCAN_WINDOW_MS = 20_000L
-        private const val CONNECT_TIMEOUT_MS = 15_000L
-        private const val MTU_FALLBACK_TIMEOUT_MS = 2_500L
-        private const val GATT_OP_TIMEOUT_MS = 2_500L
-        private const val RADIO_SETTLE_DELAY_MS = 350L
-        private const val MAX_CONNECT_ATTEMPTS = 3
+        private const val POST_CONNECT_DISCOVERY_DELAY_MS = 600L
+        private const val SERVICE_DISCOVERY_TIMEOUT_MS = 12_000L
+        private const val BOND_WATCHDOG_TIMEOUT_MS = 45_000L
+        private const val GATT_OP_TIMEOUT_MS = 2_000L
         private const val REQUESTED_MTU = 185
         private const val MAX_LOG_ENTRIES = 30
-        private const val MAX_DIAGNOSTIC_LOGS = 25
+        private const val MAX_DIAGNOSTIC_LOGS = 30
 
-        private val RETRYABLE_GATT_ERRORS = setOf(
-            8,    // GATT_CONN_TIMEOUT
-            19,   // GATT_CONN_TERMINATE_PEER_USER
-            22,   // GATT_CONN_TERMINATE_LOCAL_HOST
-            34,   // GATT_CONN_LMP_TIMEOUT
-            62,   // GATT_CONN_FAIL_ESTABLISH
-            133,  // GATT_ERROR (Android Bluedroid/Fluoride generic busy/cache error)
-            257   // GATT_FAILURE
-        )
-
-        private val TRIPPER_NAME_HINTS = listOf(
-            "re_disp", "tripper", "royal", "enfield", "re_", "re-", "re ",
-            "meteor", "himalayan", "classic", "hunter", "interceptor",
-            "super meteor", "scram", "shotgun", "guerrilla", "bullet",
-            "continental", "gt650", "disp", "pod", "nav", "uart", "bt_tripper"
-        )
-
-        fun isLikelyTripperName(name: String): Boolean {
-            val lower = name.trim().lowercase()
-            if (lower.isEmpty()) return false
-            return TRIPPER_NAME_HINTS.any { lower.contains(it) }
-        }
-
-        fun formatBondState(bondState: Int): String = when (bondState) {
-            BluetoothDevice.BOND_BONDED -> "Paired (Bonded)"
-            BluetoothDevice.BOND_BONDING -> "Pairing (PIN)…"
-            else -> "Not Paired"
-        }
+        fun isLikelyTripperName(name: String): Boolean = BleConnectionSupport.isLikelyTripperName(name)
+        fun formatBondState(bondState: Int): String = BleConnectionSupport.formatBondState(bondState)
     }
 
     private val btStateReceiver = object : BroadcastReceiver() {
@@ -155,17 +165,17 @@ class TripperBleManager(private val appContext: Context) {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
-                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                    if (state == BluetoothAdapter.STATE_ON) {
+                    val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (btState == BluetoothAdapter.STATE_ON) {
                         appendDiagnostic("Bluetooth adapter turned ON")
                         refreshAdapterStatus()
                         refreshBondedDevices()
                         if (autoReconnectEnabled && savedAddress.isNotBlank() && !userManuallyDisconnected) {
                             armAutoReconnectForIgnition()
                         }
-                    } else if (state == BluetoothAdapter.STATE_OFF) {
+                    } else if (btState == BluetoothAdapter.STATE_OFF) {
                         appendDiagnostic("Bluetooth adapter turned OFF", isError = true)
-                        disconnectInternal(updateState = true, keepAutoReconnect = true)
+                        scope.launch { disconnectInternal(updateState = true, keepAutoReconnect = true) }
                         refreshAdapterStatus()
                     }
                 }
@@ -180,48 +190,12 @@ class TripperBleManager(private val appContext: Context) {
                     val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
                     val prevBondState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.BOND_NONE)
 
+                    device?.address?.let { cachedDevices[it.uppercase()] = device }
                     refreshBondedDevices()
                     val addr = device?.address ?: return
                     if (!addr.equals(activeTargetAddress, ignoreCase = true)) return
 
-                    _state.update { it.copy(bondStateLabel = formatBondState(bondState)) }
-
-                    when (bondState) {
-                        BluetoothDevice.BOND_BONDING -> {
-                            appendDiagnostic("Pairing in progress — enter 6-digit PIN shown on Tripper Pod if prompted")
-                            _state.update {
-                                it.copy(
-                                    status = BleConnectionStatus.BONDING,
-                                    statusMessage = "Pairing with $activeTargetName — enter 6-digit PIN shown on Pod…"
-                                )
-                            }
-                        }
-
-                        BluetoothDevice.BOND_BONDED -> {
-                            appendDiagnostic("Bluetooth bond established with $activeTargetName")
-                            if (waitingForBondBeforeConnect) {
-                                waitingForBondBeforeConnect = false
-                                connectToDevice(activeTargetAddress!!, activeTargetName, autoConnectOnIgnition = false)
-                            } else if (waitingForBondBeforeDiscovery) {
-                                waitingForBondBeforeDiscovery = false
-                                activeGatt?.let { beginMtuThenDiscovery(it) }
-                            }
-                        }
-
-                        BluetoothDevice.BOND_NONE -> {
-                            if (prevBondState == BluetoothDevice.BOND_BONDING) {
-                                waitingForBondBeforeConnect = false
-                                waitingForBondBeforeDiscovery = false
-                                appendDiagnostic("Pairing canceled or rejected by Tripper Pod", isError = true)
-                                _state.update {
-                                    it.copy(
-                                        status = BleConnectionStatus.ERROR,
-                                        statusMessage = "Pairing failed or canceled. Check the 6-digit PIN on the Pod and retry."
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    handleBondStateTransition(device, bondState, prevBondState)
                 }
             }
         }
@@ -233,16 +207,132 @@ class TripperBleManager(private val appContext: Context) {
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                 addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             }
+            // System Bluetooth broadcasts originate from the OS Bluetooth process;
+            // RECEIVER_EXPORTED is required on Android 13–16 so ACTION_BOND_STATE_CHANGED is delivered.
             ContextCompat.registerReceiver(
                 appContext,
                 btStateReceiver,
                 filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED
+                ContextCompat.RECEIVER_EXPORTED
             )
         } catch (_: Exception) {
         }
+        startWritePump()
         refreshAdapterStatus()
         refreshBondedDevices()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleBondStateTransition(
+        device: BluetoothDevice,
+        bondState: Int,
+        prevBondState: Int
+    ) {
+        _state.update { it.copy(bondStateLabel = formatBondState(bondState)) }
+
+        when (bondState) {
+            BluetoothDevice.BOND_BONDING -> {
+                connectTimeoutJob?.cancel()
+                appendDiagnostic("PIN pairing in progress — enter 6-digit PIN shown on Tripper Pod")
+                _state.update {
+                    it.copy(
+                        status = BleConnectionStatus.BONDING,
+                        statusMessage = "Pairing with $activeTargetName — enter 6-digit PIN shown on Pod…"
+                    )
+                }
+                startBondWatchdog(device)
+            }
+
+            BluetoothDevice.BOND_BONDED -> {
+                bondWatchdogJob?.cancel()
+                appendDiagnostic("Bluetooth bond established with $activeTargetName")
+                if (waitingForBondBeforeConnect) {
+                    waitingForBondBeforeConnect = false
+                    val target = activeTargetAddress ?: device.address
+                    scope.launch {
+                        delay(600L) // Let OS persist Bluetooth LTK link keys before opening GATT
+                        connectToDevice(target, activeTargetName, autoConnectOnIgnition = false)
+                    }
+                } else if (waitingForBondBeforeDiscovery) {
+                    waitingForBondBeforeDiscovery = false
+                    val gatt = activeGatt
+                    if (gatt != null) {
+                        serviceDiscoveryTriggered.set(false)
+                        _state.update {
+                            it.copy(
+                                status = BleConnectionStatus.DISCOVERING_SERVICES,
+                                statusMessage = "Paired! Discovering Tripper Pod services…"
+                            )
+                        }
+                        scheduleServiceDiscovery(gatt, delayMs = 600L)
+                    } else {
+                        val target = activeTargetAddress ?: device.address
+                        scope.launch {
+                            delay(600L)
+                            connectToDevice(target, activeTargetName, autoConnectOnIgnition = false)
+                        }
+                    }
+                }
+            }
+
+            BluetoothDevice.BOND_NONE -> {
+                if (prevBondState == BluetoothDevice.BOND_BONDING) {
+                    bondWatchdogJob?.cancel()
+                    waitingForBondBeforeConnect = false
+                    waitingForBondBeforeDiscovery = false
+                    appendDiagnostic("PIN pairing canceled or rejected by Tripper Pod", isError = true)
+                    _state.update {
+                        it.copy(
+                            status = BleConnectionStatus.ERROR,
+                            statusMessage = "Pairing canceled or wrong PIN. Check the 6-digit PIN on your Pod and retry."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Fallback polling guard during PIN pairing so even if an OEM Android build
+     * delays or drops ACTION_BOND_STATE_CHANGED, BOND_BONDED is detected promptly.
+     */
+    @SuppressLint("MissingPermission")
+    private fun startBondWatchdog(device: BluetoothDevice) {
+        bondWatchdogJob?.cancel()
+        bondWatchdogJob = scope.launch {
+            val deadline = System.currentTimeMillis() + BOND_WATCHDOG_TIMEOUT_MS
+            while (System.currentTimeMillis() < deadline &&
+                (waitingForBondBeforeConnect || waitingForBondBeforeDiscovery)
+            ) {
+                delay(1_200L)
+                val currentBond = try {
+                    device.bondState
+                } catch (_: Exception) {
+                    BluetoothDevice.BOND_NONE
+                }
+                if (currentBond == BluetoothDevice.BOND_BONDED) {
+                    handleBondStateTransition(device, BluetoothDevice.BOND_BONDED, BluetoothDevice.BOND_BONDING)
+                    return@launch
+                } else if (currentBond == BluetoothDevice.BOND_NONE &&
+                    _state.value.status == BleConnectionStatus.BONDING &&
+                    System.currentTimeMillis() > deadline - (BOND_WATCHDOG_TIMEOUT_MS - 6_000L)
+                ) {
+                    handleBondStateTransition(device, BluetoothDevice.BOND_NONE, BluetoothDevice.BOND_BONDING)
+                    return@launch
+                }
+            }
+            if (waitingForBondBeforeConnect || waitingForBondBeforeDiscovery) {
+                waitingForBondBeforeConnect = false
+                waitingForBondBeforeDiscovery = false
+                appendDiagnostic("PIN pairing timed out after 45s", isError = true)
+                _state.update {
+                    it.copy(
+                        status = BleConnectionStatus.ERROR,
+                        statusMessage = "Pairing timed out. Ensure ignition is ON and tap Pair again."
+                    )
+                }
+            }
+        }
     }
 
     fun configureAutoReconnect(enabled: Boolean, podAddress: String, podName: String) {
@@ -255,19 +345,19 @@ class TripperBleManager(private val appContext: Context) {
             !_state.value.isConnected &&
             !_state.value.isConnectingOrSyncing &&
             _state.value.status != BleConnectionStatus.SCANNING &&
+            _state.value.status != BleConnectionStatus.ERROR &&
             hasBleScanPermissions() && isBluetoothEnabled()
         ) {
             armAutoReconnectForIgnition()
         } else if (!enabled && _state.value.isWaitingForBike) {
             autoReconnectJob?.cancel()
-            disconnectInternal(updateState = true, keepAutoReconnect = false)
+            scope.launch { disconnectInternal(updateState = true, keepAutoReconnect = false) }
         }
     }
 
     fun updateCustomUuids(serviceUuidRaw: String, txCharUuidRaw: String) {
         customServiceUuid = TripperProtocolEncoder.parseUuidOrNull(serviceUuidRaw)
         customTxCharUuid = TripperProtocolEncoder.parseUuidOrNull(txCharUuidRaw)
-        // If already connected, immediately rebind TX characteristic if matching
         val gatt = activeGatt
         if (gatt != null && _state.value.isConnected) {
             val resolved = resolveTxCharacteristic(gatt)
@@ -312,6 +402,29 @@ class TripperBleManager(private val appContext: Context) {
     fun isBluetoothEnabled(): Boolean = bluetoothAdapter?.isEnabled == true
 
     @SuppressLint("MissingPermission")
+    private fun resolveBluetoothDevice(adapter: BluetoothAdapter, address: String): BluetoothDevice? {
+        val normalized = address.trim().uppercase()
+        cachedDevices[normalized]?.let { return it }
+
+        // Check bonded devices list before falling back to getRemoteDevice (preserves device type/metadata)
+        try {
+            adapter.bondedDevices.orEmpty()
+                .firstOrNull { it.address.equals(normalized, ignoreCase = true) }
+                ?.let {
+                    cachedDevices[normalized] = it
+                    return it
+                }
+        } catch (_: Exception) {
+        }
+
+        return try {
+            adapter.getRemoteDevice(normalized)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     fun refreshBondedDevices() {
         val adapter = bluetoothAdapter
         if (adapter == null || !hasBleScanPermissions() || !adapter.isEnabled) {
@@ -319,20 +432,23 @@ class TripperBleManager(private val appContext: Context) {
             return
         }
 
-        val osConnectedAddresses: Set<String> = try {
-            bluetoothManager?.getConnectedDevices(BluetoothProfile.GATT)
-                ?.mapNotNull { it.address?.uppercase() }
-                ?.toSet()
-                .orEmpty()
+        val osConnectedDevices: List<BluetoothDevice> = try {
+            bluetoothManager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty()
         } catch (_: Exception) {
-            emptySet()
+            emptyList()
         }
+        osConnectedDevices.forEach { dev ->
+            dev.address?.let { cachedDevices[it.uppercase()] = dev }
+        }
+        val osConnectedAddresses = osConnectedDevices.mapNotNull { it.address?.uppercase() }.toSet()
 
         val bonded = try {
             adapter.bondedDevices.orEmpty().mapNotNull { dev ->
                 val addr = dev.address ?: return@mapNotNull null
+                cachedDevices[addr.uppercase()] = dev
                 val name = try { dev.name } catch (_: SecurityException) { null }
                     ?.takeIf { it.isNotBlank() } ?: "Paired Bluetooth Device"
+                val devType = try { dev.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
                 val likely = isLikelyTripperName(name) || addr.equals(savedAddress, ignoreCase = true)
                 ScannedPodDevice(
                     name = name,
@@ -340,7 +456,8 @@ class TripperBleManager(private val appContext: Context) {
                     rssi = 0,
                     isLikelyTripper = likely,
                     isBonded = true,
-                    isSystemConnected = addr.uppercase() in osConnectedAddresses
+                    isSystemConnected = addr.uppercase() in osConnectedAddresses,
+                    deviceTypeLabel = BleConnectionSupport.formatDeviceType(devType)
                 )
             }.sortedWith(
                 compareByDescending<ScannedPodDevice> { it.isLikelyTripper }
@@ -393,7 +510,7 @@ class TripperBleManager(private val appContext: Context) {
                     _state.update {
                         it.copy(
                             status = BleConnectionStatus.DISCONNECTED,
-                            statusMessage = "Ready to scan or connect to paired Royal Enfield Tripper Pod"
+                            statusMessage = "Ready to scan or connect to Royal Enfield Tripper Pod"
                         )
                     }
                 }
@@ -422,64 +539,85 @@ class TripperBleManager(private val appContext: Context) {
 
         autoReconnectJob?.cancel()
         connectJob?.cancel()
-        stopScanInternal(updateState = false)
-        discoveredMap.clear()
-        refreshBondedDevices()
+        bondWatchdogJob?.cancel()
 
-        val settingsBuilder = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            settingsBuilder
-                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
-                .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
-        }
+        scope.launch {
+            // Close any lingering WAITING_FOR_BIKE / stale GATT slot before scanning
+            if (!_state.value.isConnected && activeGatt != null) {
+                disconnectInternal(updateState = false, keepAutoReconnect = false)
+                delay(250L)
+            }
+            stopScanOnMain(updateState = false)
 
-        try {
-            scanner.startScan(null, settingsBuilder.build(), leScanCallback)
-            appendDiagnostic("Started aggressive BLE scan (20s window)")
-            _state.update {
-                it.copy(
-                    status = BleConnectionStatus.SCANNING,
-                    statusMessage = "Scanning for RE_DISP / Tripper Pod… (turn bike ignition ON)",
-                    discoveredDevices = emptyList(),
-                    lastGattErrorCode = null
-                )
+            discoveredMap.clear()
+            refreshBondedDevices()
+
+            val settingsBuilder = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                settingsBuilder
+                    .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                    .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+                    .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
             }
-            scanTimeoutJob = scope.launch {
-                delay(SCAN_WINDOW_MS)
-                stopScan()
-            }
-        } catch (_: SecurityException) {
-            _state.update {
-                it.copy(
-                    status = BleConnectionStatus.PERMISSION_REQUIRED,
-                    statusMessage = "Bluetooth scan permission denied"
-                )
-            }
-        } catch (e: Exception) {
-            appendDiagnostic("BLE scan exception: ${e.localizedMessage}", isError = true)
-            _state.update {
-                it.copy(
-                    status = BleConnectionStatus.ERROR,
-                    statusMessage = "BLE scan error: ${e.localizedMessage ?: "Unknown"}"
-                )
+
+            withContext(Dispatchers.Main.immediate) {
+                try {
+                    if (adapter.isDiscovering) {
+                        runCatching { adapter.cancelDiscovery() }
+                    }
+                    scanner.startScan(null, settingsBuilder.build(), leScanCallback)
+                    appendDiagnostic("Started low-latency BLE scan (20s window)")
+                    _state.update {
+                        it.copy(
+                            status = BleConnectionStatus.SCANNING,
+                            statusMessage = "Scanning for RE_DISP / Tripper Pod… (keep bike ignition ON)",
+                            discoveredDevices = emptyList(),
+                            lastGattErrorCode = null
+                        )
+                    }
+                    scanTimeoutJob?.cancel()
+                    scanTimeoutJob = scope.launch {
+                        delay(SCAN_WINDOW_MS)
+                        stopScan()
+                    }
+                } catch (_: SecurityException) {
+                    _state.update {
+                        it.copy(
+                            status = BleConnectionStatus.PERMISSION_REQUIRED,
+                            statusMessage = "Bluetooth scan permission denied"
+                        )
+                    }
+                } catch (e: Exception) {
+                    appendDiagnostic("BLE scan exception: ${e.localizedMessage}", isError = true)
+                    _state.update {
+                        it.copy(
+                            status = BleConnectionStatus.ERROR,
+                            statusMessage = "BLE scan error: ${e.localizedMessage ?: "Unknown"}"
+                        )
+                    }
+                }
             }
         }
     }
 
     fun stopScan() {
-        stopScanInternal(updateState = true)
+        scope.launch { stopScanOnMain(updateState = true) }
     }
 
     @SuppressLint("MissingPermission")
-    private fun stopScanInternal(updateState: Boolean) {
+    private suspend fun stopScanOnMain(updateState: Boolean) {
         scanTimeoutJob?.cancel()
         scanTimeoutJob = null
-        if (hasBleScanPermissions()) {
-            try {
-                bluetoothAdapter?.bluetoothLeScanner?.stopScan(leScanCallback)
-            } catch (_: Exception) {
+        withContext(Dispatchers.Main.immediate) {
+            if (hasBleScanPermissions()) {
+                runCatching { bluetoothAdapter?.bluetoothLeScanner?.stopScan(leScanCallback) }
+                runCatching {
+                    val adapter = bluetoothAdapter
+                    if (adapter != null && adapter.isDiscovering) {
+                        adapter.cancelDiscovery()
+                    }
+                }
             }
         }
         if (updateState && _state.value.status == BleConnectionStatus.SCANNING) {
@@ -490,7 +628,7 @@ class TripperBleManager(private val appContext: Context) {
                     status = BleConnectionStatus.DISCONNECTED,
                     statusMessage = when {
                         found > 0 -> "Scan complete — $found BLE device(s) found"
-                        pairedCount > 0 -> "No new pods advertising — tap your Paired Pod above or close the official RE app"
+                        pairedCount > 0 -> "No new pods advertising — tap your Paired Pod below or close the official RE app"
                         else -> "No Tripper Pod found. Turn bike ignition ON, close official Royal Enfield app, and retry."
                     }
                 )
@@ -499,8 +637,8 @@ class TripperBleManager(private val appContext: Context) {
     }
 
     /**
-     * Initiates Bluetooth OS pairing (6-digit PIN prompt on Tripper Pod) if unbonded,
-     * then automatically connects to GATT once bonded.
+     * Initiates Android OS Bluetooth pairing (6-digit PIN prompt on Tripper Pod) if unbonded,
+     * then automatically connects to GATT using the preserved BluetoothDevice handle.
      */
     @SuppressLint("MissingPermission")
     fun pairAndConnect(address: String, fallbackName: String = "Tripper Pod") {
@@ -510,9 +648,8 @@ class TripperBleManager(private val appContext: Context) {
             return
         }
 
-        val device = try {
-            adapter.getRemoteDevice(address)
-        } catch (_: IllegalArgumentException) {
+        val device = resolveBluetoothDevice(adapter, address)
+        if (device == null) {
             _state.update {
                 it.copy(
                     status = BleConnectionStatus.ERROR,
@@ -531,36 +668,46 @@ class TripperBleManager(private val appContext: Context) {
         userManuallyDisconnected = false
         autoReconnectJob?.cancel()
         connectJob?.cancel()
-        stopScanInternal(updateState = false)
-        disconnectInternal(updateState = false, keepAutoReconnect = false)
+        bondWatchdogJob?.cancel()
 
-        activeTargetAddress = address
-        activeTargetName = fallbackName
-        waitingForBondBeforeConnect = true
+        connectJob = scope.launch {
+            stopScanOnMain(updateState = false)
+            disconnectInternal(updateState = false, keepAutoReconnect = false)
+            delay(350L)
 
-        _state.update {
-            it.copy(
-                status = BleConnectionStatus.BONDING,
-                connectedDeviceName = fallbackName,
-                connectedDeviceAddress = address,
-                bondStateLabel = "Pairing (PIN)…",
-                statusMessage = "Requesting pairing with $fallbackName — enter 6-digit PIN from Pod…"
-            )
-        }
+            activeTargetAddress = address
+            activeTargetName = fallbackName
+            waitingForBondBeforeConnect = true
+            waitingForBondBeforeDiscovery = false
+            autoBondTriedThisSession = true
 
-        mainHandler.post {
-            val started = try {
-                device.createBond()
-            } catch (e: Exception) {
-                appendDiagnostic("createBond failed: ${e.localizedMessage}", isError = true)
-                false
+            _state.update {
+                it.copy(
+                    status = BleConnectionStatus.BONDING,
+                    connectedDeviceName = fallbackName,
+                    connectedDeviceAddress = address,
+                    bondStateLabel = "Pairing (PIN)…",
+                    lastGattErrorCode = null,
+                    statusMessage = "Requesting pairing with $fallbackName — enter 6-digit PIN shown on Pod…"
+                )
             }
+
+            val started = withContext(Dispatchers.Main.immediate) {
+                try {
+                    device.createBond()
+                } catch (e: Exception) {
+                    appendDiagnostic("createBond failed: ${e.localizedMessage}", isError = true)
+                    false
+                }
+            }
+
             if (!started) {
                 waitingForBondBeforeConnect = false
-                appendDiagnostic("OS pairing trigger declined — attempting direct BLE GATT connect")
+                appendDiagnostic("OS createBond declined — trying direct BLE GATT connect")
                 connectToDevice(address, fallbackName, autoConnectOnIgnition = false)
             } else {
-                appendDiagnostic("Initiated OS Bluetooth bond (PIN pairing) for $address")
+                appendDiagnostic("Initiated OS PIN bond for $fallbackName ($address)")
+                startBondWatchdog(device)
             }
         }
     }
@@ -580,8 +727,10 @@ class TripperBleManager(private val appContext: Context) {
         userManuallyDisconnected = false
         autoReconnectJob?.cancel()
         connectJob?.cancel()
+        bondWatchdogJob?.cancel()
         waitingForBondBeforeConnect = false
         waitingForBondBeforeDiscovery = false
+        autoBondTriedThisSession = false
 
         activeTargetAddress = address
         activeTargetName = fallbackName
@@ -592,8 +741,7 @@ class TripperBleManager(private val appContext: Context) {
             address = address,
             fallbackName = fallbackName,
             autoConnectOnIgnition = autoConnectOnIgnition,
-            attemptNumber = 1,
-            clearCacheBeforeConnect = false
+            attemptNumber = 1
         )
     }
 
@@ -602,15 +750,13 @@ class TripperBleManager(private val appContext: Context) {
         address: String,
         fallbackName: String,
         autoConnectOnIgnition: Boolean,
-        attemptNumber: Int,
-        clearCacheBeforeConnect: Boolean
+        attemptNumber: Int
     ) {
         val adapter = bluetoothAdapter ?: return
         currentAttemptCount = attemptNumber
 
-        val device: BluetoothDevice = try {
-            adapter.getRemoteDevice(address)
-        } catch (_: IllegalArgumentException) {
+        val device = resolveBluetoothDevice(adapter, address)
+        if (device == null) {
             _state.update {
                 it.copy(
                     status = BleConnectionStatus.ERROR,
@@ -626,15 +772,23 @@ class TripperBleManager(private val appContext: Context) {
             fallbackName
         }
         activeTargetName = resolvedName
+        val deviceType = try { device.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
+        val deviceTypeLabel = BleConnectionSupport.formatDeviceType(deviceType)
         val bondLabel = try { formatBondState(device.bondState) } catch (_: Exception) { "Unknown" }
+        val strategy = BleConnectionSupport.chooseConnectStrategy(
+            attemptNumber = attemptNumber,
+            deviceType = deviceType,
+            autoConnectOnIgnition = autoConnectOnIgnition
+        )
 
         connectJob?.cancel()
         connectJob = scope.launch {
-            stopScanInternal(updateState = false)
+            // Synchronously stop scan, cancel classic discovery & close old GATT on Main thread FIRST
+            stopScanOnMain(updateState = false)
             disconnectInternal(updateState = false, keepAutoReconnect = false)
 
-            // Critical radio settle delay prevents Android GATT 133 after stopScan()/gatt.close()
-            delay(RADIO_SETTLE_DELAY_MS)
+            // Mandatory radio settle delay prevents Android GATT 133 / 62 after scan stop / close
+            delay(strategy.settleDelayMs)
 
             serviceDiscoveryTriggered.set(false)
             _state.update {
@@ -645,47 +799,41 @@ class TripperBleManager(private val appContext: Context) {
                     connectionAttempt = attemptNumber,
                     bondStateLabel = bondLabel,
                     lastGattErrorCode = null,
-                    statusMessage = if (autoConnectOnIgnition) {
-                        "Listening for $resolvedName — auto-connects when bike ignition turns ON"
-                    } else if (attemptNumber == 1) {
-                        "Connecting to $resolvedName…"
-                    } else {
-                        "Retrying connection to $resolvedName (attempt $attemptNumber/$MAX_CONNECT_ATTEMPTS)…"
+                    statusMessage = when {
+                        autoConnectOnIgnition ->
+                            "Listening for $resolvedName — auto-connects when bike ignition turns ON"
+                        attemptNumber == 1 ->
+                            "Connecting to $resolvedName (${strategy.modeLabel} ${strategy.transportLabel})…"
+                        else ->
+                            "Retrying $resolvedName — ${strategy.modeLabel} ${strategy.transportLabel} (${attemptNumber}/${BleConnectionSupport.MAX_CONNECT_ATTEMPTS})…"
                     }
                 )
             }
 
-            // Use TRANSPORT_LE by default; on final retry of dual-mode modules, try TRANSPORT_AUTO
-            val transport = if (attemptNumber >= MAX_CONNECT_ATTEMPTS && device.type == BluetoothDevice.DEVICE_TYPE_DUAL) {
-                BluetoothDevice.TRANSPORT_AUTO
-            } else {
-                BluetoothDevice.TRANSPORT_LE
-            }
-            val transportLabel = if (transport == BluetoothDevice.TRANSPORT_LE) "LE" else "AUTO"
-            appendDiagnostic("Attempt $attemptNumber/$MAX_CONNECT_ATTEMPTS → $resolvedName ($address, $transportLabel, $bondLabel)")
+            val fromLiveScan = cachedDevices.containsKey(address.uppercase())
+            appendDiagnostic(
+                "Attempt $attemptNumber/${BleConnectionSupport.MAX_CONNECT_ATTEMPTS} → $resolvedName " +
+                    "($address, type=$deviceTypeLabel, ${strategy.modeLabel}/${strategy.transportLabel}, " +
+                    "handle=${if (fromLiveScan) "live" else "remote"}, $bondLabel)"
+            )
 
-            mainHandler.post {
+            val gatt: BluetoothGatt? = withContext(Dispatchers.Main.immediate) {
                 try {
-                    val gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    // Use the battle-tested 4-arg connectGatt(context, autoConnect, callback, transport)
+                    // which avoids PHY_LE_1M_MASK bugs on several OEM Bluetooth stacks.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         device.connectGatt(
                             appContext,
-                            autoConnectOnIgnition,
+                            strategy.autoConnect,
                             gattCallback,
-                            transport,
-                            BluetoothDevice.PHY_LE_1M_MASK,
-                            mainHandler
+                            strategy.transport
                         )
                     } else {
                         device.connectGatt(
                             appContext,
-                            autoConnectOnIgnition,
-                            gattCallback,
-                            transport
+                            strategy.autoConnect,
+                            gattCallback
                         )
-                    }
-                    activeGatt = gatt
-                    if (clearCacheBeforeConnect && gatt != null) {
-                        appendDiagnostic("Fresh public-SDK GATT session opened for clean service discovery")
                     }
                 } catch (_: SecurityException) {
                     _state.update {
@@ -694,31 +842,47 @@ class TripperBleManager(private val appContext: Context) {
                             statusMessage = "Bluetooth Connect permission required"
                         )
                     }
+                    null
                 } catch (e: Exception) {
                     appendDiagnostic("connectGatt threw ${e.localizedMessage}", isError = true)
-                    _state.update {
-                        it.copy(
-                            status = BleConnectionStatus.ERROR,
-                            statusMessage = "Connection failed: ${e.localizedMessage ?: "GATT error"}"
-                        )
-                    }
+                    null
                 }
             }
 
-            // Enforce 15s connection timeout for manual connects so UI never hangs indefinitely
-            if (!autoConnectOnIgnition) {
-                connectTimeoutJob?.cancel()
-                connectTimeoutJob = scope.launch {
-                    delay(CONNECT_TIMEOUT_MS)
-                    val cur = _state.value.status
-                    if (cur == BleConnectionStatus.CONNECTING || cur == BleConnectionStatus.DISCOVERING_SERVICES) {
-                        appendDiagnostic("Connection timed out after ${CONNECT_TIMEOUT_MS / 1000}s (attempt $attemptNumber)", isError = true)
-                        handleRetryOrFail(
-                            statusCode = 8,
-                            reason = "Connection timed out — ensure bike ignition is ON and close official Royal Enfield app"
-                        )
-                    }
+            if (gatt == null) {
+                if (_state.value.status != BleConnectionStatus.PERMISSION_REQUIRED) {
+                    appendDiagnostic("connectGatt() returned null on attempt $attemptNumber", isError = true)
+                    handleRetryOrFail(
+                        statusCode = 133,
+                        reason = "Bluetooth stack rejected connection (null GATT) — toggle Bluetooth and retry"
+                    )
                 }
+                return@launch
+            }
+
+            activeGatt = gatt
+
+            if (!autoConnectOnIgnition && strategy.timeoutMs > 0L) {
+                startConnectionTimeout(
+                    timeoutMs = strategy.timeoutMs,
+                    reason = if (deviceType == BluetoothDevice.DEVICE_TYPE_CLASSIC) {
+                        "Device looks like Classic Bluetooth audio, not BLE Tripper Pod. Select RE_DISP (BLE) instead."
+                    } else {
+                        "Connection timed out — ensure bike ignition is ON, close official Royal Enfield app, or tap Pair (PIN)."
+                    }
+                )
+            }
+        }
+    }
+
+    private fun startConnectionTimeout(timeoutMs: Long, reason: String) {
+        connectTimeoutJob?.cancel()
+        connectTimeoutJob = scope.launch {
+            delay(timeoutMs)
+            val cur = _state.value.status
+            if (cur == BleConnectionStatus.CONNECTING || cur == BleConnectionStatus.DISCOVERING_SERVICES) {
+                appendDiagnostic("Timed out in $cur after ${timeoutMs / 1000}s (attempt $currentAttemptCount)", isError = true)
+                handleRetryOrFail(statusCode = 8, reason = reason)
             }
         }
     }
@@ -734,9 +898,10 @@ class TripperBleManager(private val appContext: Context) {
         appendDiagnostic("Bound TX characteristic → $charUuidStr")
         _state.update {
             it.copy(
+                status = BleConnectionStatus.CONNECTED,
                 activeServiceUuid = serviceUuidStr,
                 activeCharacteristicUuid = charUuidStr,
-                statusMessage = "TX channel locked to ${charUuidStr.take(8)}…"
+                statusMessage = "Synced · TX channel ${charUuidStr.take(8)}…"
             )
         }
         return true
@@ -764,24 +929,31 @@ class TripperBleManager(private val appContext: Context) {
         autoReconnectJob?.cancel()
         connectJob?.cancel()
         connectTimeoutJob?.cancel()
-        mtuFallbackJob?.cancel()
-        disconnectInternal(updateState = true, keepAutoReconnect = false)
+        bondWatchdogJob?.cancel()
+        postConnectSetupJob?.cancel()
+        scope.launch {
+            disconnectInternal(updateState = true, keepAutoReconnect = false)
+        }
     }
 
     @SuppressLint("MissingPermission")
-    private fun disconnectInternal(updateState: Boolean, keepAutoReconnect: Boolean) {
+    private suspend fun disconnectInternal(updateState: Boolean, keepAutoReconnect: Boolean) {
         connectTimeoutJob?.cancel()
         connectTimeoutJob = null
-        mtuFallbackJob?.cancel()
-        mtuFallbackJob = null
+        postConnectSetupJob?.cancel()
+        postConnectSetupJob = null
         rssiPollJob?.cancel()
         rssiPollJob = null
         batteryPollJob?.cancel()
         batteryPollJob = null
+        pendingMtuOp?.cancel()
+        pendingMtuOp = null
         pendingDescriptorOp?.cancel()
         pendingDescriptorOp = null
         pendingReadOp?.cancel()
         pendingReadOp = null
+        pendingWriteOp?.cancel()
+        pendingWriteOp = null
         txCharacteristic = null
         batteryCharacteristic = null
         telemetryNotifyCharacteristic = null
@@ -789,12 +961,9 @@ class TripperBleManager(private val appContext: Context) {
         val gatt = activeGatt
         activeGatt = null
         if (gatt != null && hasBleScanPermissions()) {
-            mainHandler.post {
-                try {
-                    gatt.disconnect()
-                    gatt.close()
-                } catch (_: Exception) {
-                }
+            withContext(Dispatchers.Main.immediate) {
+                runCatching { gatt.disconnect() }
+                runCatching { gatt.close() }
             }
         }
         if (updateState) {
@@ -827,11 +996,8 @@ class TripperBleManager(private val appContext: Context) {
         val gatt = activeGatt ?: return false
         val batChar = batteryCharacteristic ?: return false
         if (!_state.value.isConnected || !hasBleScanPermissions()) return false
-        return try {
-            gatt.readCharacteristic(batChar)
-        } catch (_: Exception) {
-            false
-        }
+        scope.launch { readCharacteristicSuspending(gatt, batChar) }
+        return true
     }
 
     fun sendNavigationFrame(
@@ -892,32 +1058,74 @@ class TripperBleManager(private val appContext: Context) {
         return writeFrame(payload, "STANDBY · Clear Nav")
     }
 
+    private fun startWritePump() {
+        writePumpJob?.cancel()
+        writePumpJob = scope.launch {
+            for (job in writeChannel) {
+                if (activeGatt !== job.gatt || !_state.value.isConnected || !hasBleScanPermissions()) {
+                    continue
+                }
+                executeSerializedWrite(job.gatt, job.characteristic, job.payload)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun executeSerializedWrite(
+        gatt: BluetoothGatt,
+        char: BluetoothGattCharacteristic,
+        payload: ByteArray
+    ) {
+        gattOpMutex.withLock {
+            if (activeGatt !== gatt || !_state.value.isConnected || !hasBleScanPermissions()) return
+            val supportsNoResp =
+                (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+            val writeType = if (supportsNoResp) {
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            } else {
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            }
+
+            val deferred = CompletableDeferred<Int>()
+            pendingWriteOp = deferred
+            val initiated = withContext(Dispatchers.Main.immediate) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeCharacteristic(char, payload, writeType) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION")
+                        char.writeType = writeType
+                        @Suppress("DEPRECATION")
+                        char.value = payload
+                        @Suppress("DEPRECATION")
+                        gatt.writeCharacteristic(char)
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            try {
+                if (initiated) {
+                    if (supportsNoResp) {
+                        // Brief pacing interval prevents buffer overflow on embedded BLE UART chips
+                        delay(35L)
+                    } else {
+                        withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
+                    }
+                }
+            } finally {
+                if (pendingWriteOp === deferred) pendingWriteOp = null
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun writeFrame(payload: ByteArray, label: String): Boolean {
         val gatt = activeGatt
         val char = txCharacteristic
-        val delivered: Boolean = if (gatt != null && char != null && _state.value.isConnected && hasBleScanPermissions()) {
-            try {
-                val supportsNoResp =
-                    (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-                val writeType = if (supportsNoResp) {
-                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                } else {
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeCharacteristic(char, payload, writeType) == BluetoothStatusCodes.SUCCESS
-                } else {
-                    @Suppress("DEPRECATION")
-                    char.writeType = writeType
-                    @Suppress("DEPRECATION")
-                    char.value = payload
-                    @Suppress("DEPRECATION")
-                    gatt.writeCharacteristic(char)
-                }
-            } catch (_: Exception) {
-                false
-            }
+        val canQueue = gatt != null && char != null && _state.value.isConnected && hasBleScanPermissions()
+        val queued = if (canQueue) {
+            writeChannel.trySend(QueuedGattWrite(gatt!!, char!!, payload)).isSuccess
         } else {
             false
         }
@@ -929,17 +1137,17 @@ class TripperBleManager(private val appContext: Context) {
             label = label,
             hexPayload = TripperProtocolEncoder.toHexString(payload),
             byteCount = payload.size,
-            deliveredOverBle = delivered
+            deliveredOverBle = queued
         )
 
         _state.update { prev ->
             prev.copy(
-                packetsTransmitted = if (delivered) prev.packetsTransmitted + 1 else prev.packetsTransmitted,
-                lastSyncTimestampMs = if (delivered) now else prev.lastSyncTimestampMs,
+                packetsTransmitted = if (queued) prev.packetsTransmitted + 1 else prev.packetsTransmitted,
+                lastSyncTimestampMs = if (queued) now else prev.lastSyncTimestampMs,
                 packetHistory = (listOf(entry) + prev.packetHistory).take(MAX_LOG_ENTRIES)
             )
         }
-        return delivered
+        return queued
     }
 
     private val leScanCallback = object : ScanCallback() {
@@ -947,6 +1155,9 @@ class TripperBleManager(private val appContext: Context) {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device ?: return
             val address = device.address ?: return
+            // CRITICAL: cache the live BluetoothDevice object so its BLE Public/Random address type is preserved!
+            cachedDevices[address.uppercase()] = device
+
             val name = result.scanRecord?.deviceName
                 ?: try { device.name } catch (_: SecurityException) { null }
                 ?: ""
@@ -956,6 +1167,7 @@ class TripperBleManager(private val appContext: Context) {
                 .orEmpty()
 
             val isBonded = try { device.bondState == BluetoothDevice.BOND_BONDED } catch (_: Exception) { false }
+            val devType = try { device.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_LE }
             val isLikelyTripper = isLikelyTripperDevice(name, serviceUuids) ||
                 address.equals(savedAddress, ignoreCase = true)
 
@@ -968,6 +1180,7 @@ class TripperBleManager(private val appContext: Context) {
                 isLikelyTripper = isLikelyTripper,
                 advertisedServiceUuids = serviceUuids,
                 isBonded = isBonded,
+                deviceTypeLabel = BleConnectionSupport.formatDeviceType(devType),
                 lastSeenMs = System.currentTimeMillis()
             )
             discoveredMap[address] = entry
@@ -1008,87 +1221,72 @@ class TripperBleManager(private val appContext: Context) {
         _state.update { it.copy(discoveredDevices = sorted) }
     }
 
+    /**
+     * Runs discoverServices() FIRST after STATE_CONNECTED (with a clean 600ms settle delay).
+     * Never blocks service discovery on requestMtu() or requestConnectionPriority(), which can
+     * cause embedded automotive BLE pods to reject or stall the initial handshake.
+     */
     @SuppressLint("MissingPermission")
-    private fun beginMtuThenDiscovery(gatt: BluetoothGatt) {
-        serviceDiscoveryTriggered.set(false)
-        mtuFallbackJob?.cancel()
-
-        scope.launch {
-            // Brief settle delay prevents collision with link-layer parameter updates
-            delay(300L)
-            if (activeGatt !== gatt) return@launch
-
-            mainHandler.post {
-                try {
-                    gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                } catch (_: Exception) {
-                }
-                val mtuStarted = try {
-                    gatt.requestMtu(REQUESTED_MTU)
-                } catch (_: Exception) {
-                    false
-                }
-                if (mtuStarted) {
-                    appendDiagnostic("Requested MTU $REQUESTED_MTU (awaiting callback before service discovery)")
-                } else {
-                    appendDiagnostic("MTU request skipped — starting GATT service discovery")
-                    triggerServiceDiscoveryOnce(gatt)
-                }
-            }
-
-            // Safety fallback if the Tripper Pod firmware never answers MTU exchange
-            mtuFallbackJob = scope.launch {
-                delay(MTU_FALLBACK_TIMEOUT_MS)
-                if (activeGatt === gatt && !serviceDiscoveryTriggered.get()) {
-                    appendDiagnostic("MTU callback timeout — proceeding with service discovery")
-                    triggerServiceDiscoveryOnce(gatt)
-                }
-            }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun triggerServiceDiscoveryOnce(gatt: BluetoothGatt) {
+    private fun scheduleServiceDiscovery(gatt: BluetoothGatt, delayMs: Long = POST_CONNECT_DISCOVERY_DELAY_MS) {
         if (!serviceDiscoveryTriggered.compareAndSet(false, true)) return
-        mtuFallbackJob?.cancel()
         scope.launch {
-            delay(150L)
+            delay(delayMs)
             if (activeGatt !== gatt) return@launch
-            mainHandler.post {
-                val ok = try {
+
+            startConnectionTimeout(
+                timeoutMs = SERVICE_DISCOVERY_TIMEOUT_MS,
+                reason = "Connected to Pod, but GATT service discovery timed out. Close official RE app or tap Pair (PIN)."
+            )
+
+            val ok = withContext(Dispatchers.Main.immediate) {
+                try {
                     gatt.discoverServices()
                 } catch (e: Exception) {
                     appendDiagnostic("discoverServices threw ${e.localizedMessage}", isError = true)
                     false
                 }
-                if (ok) {
-                    appendDiagnostic("Discovering Tripper Pod GATT services…")
-                } else {
-                    appendDiagnostic("discoverServices() returned false", isError = true)
-                    handleRetryOrFail(133, "GATT service discovery could not start (GATT 133)")
-                }
+            }
+            if (ok) {
+                appendDiagnostic("Discovering Tripper Pod GATT services…")
+            } else {
+                appendDiagnostic("discoverServices() returned false", isError = true)
+                handleRetryOrFail(133, "GATT service discovery could not start (GATT 133)")
             }
         }
     }
 
     private fun handleRetryOrFail(statusCode: Int, reason: String) {
         val targetAddr = activeTargetAddress
+
+        // If the Pod specifically rejected due to missing auth/encryption, initiate PIN pairing once!
+        if (!userManuallyDisconnected &&
+            targetAddr != null &&
+            !autoBondTriedThisSession &&
+            BleConnectionSupport.isBondingRequiredError(statusCode)
+        ) {
+            appendDiagnostic("GATT $statusCode requires PIN pairing — initiating OS bond automatically")
+            pairAndConnect(targetAddr, activeTargetName)
+            return
+        }
+
         val canRetry = !userManuallyDisconnected &&
             !activeAutoConnectMode &&
             targetAddr != null &&
-            currentAttemptCount < MAX_CONNECT_ATTEMPTS &&
-            statusCode in RETRYABLE_GATT_ERRORS
+            currentAttemptCount < BleConnectionSupport.MAX_CONNECT_ATTEMPTS &&
+            BleConnectionSupport.isRetryableGattError(statusCode)
 
         if (canRetry && targetAddr != null) {
             val nextAttempt = currentAttemptCount + 1
-            val backoffMs = 600L * nextAttempt
-            appendDiagnostic("Transient GATT $statusCode — auto-retrying ($nextAttempt/$MAX_CONNECT_ATTEMPTS) in ${backoffMs}ms")
+            val backoffMs = 500L * nextAttempt
+            appendDiagnostic(
+                "Transient GATT $statusCode — escalating to strategy $nextAttempt/${BleConnectionSupport.MAX_CONNECT_ATTEMPTS} in ${backoffMs}ms"
+            )
             _state.update {
                 it.copy(
                     status = BleConnectionStatus.CONNECTING,
                     connectionAttempt = nextAttempt,
                     lastGattErrorCode = statusCode,
-                    statusMessage = "GATT $statusCode — refreshing cache & retrying ($nextAttempt/$MAX_CONNECT_ATTEMPTS)…"
+                    statusMessage = "GATT $statusCode — switching BLE mode & retrying ($nextAttempt/${BleConnectionSupport.MAX_CONNECT_ATTEMPTS})…"
                 )
             }
             connectJob?.cancel()
@@ -1099,21 +1297,21 @@ class TripperBleManager(private val appContext: Context) {
                     address = targetAddr,
                     fallbackName = activeTargetName,
                     autoConnectOnIgnition = false,
-                    attemptNumber = nextAttempt,
-                    clearCacheBeforeConnect = true
+                    attemptNumber = nextAttempt
                 )
             }
             return
         }
 
-        // Terminal failure for this attempt sequence — surface actionable error code & advice
-        disconnectInternal(updateState = false, keepAutoReconnect = false)
-        _state.update {
-            it.copy(
-                status = BleConnectionStatus.ERROR,
-                lastGattErrorCode = statusCode,
-                statusMessage = reason
-            )
+        scope.launch {
+            disconnectInternal(updateState = false, keepAutoReconnect = false)
+            _state.update {
+                it.copy(
+                    status = BleConnectionStatus.ERROR,
+                    lastGattErrorCode = statusCode,
+                    statusMessage = reason
+                )
+            }
         }
     }
 
@@ -1126,8 +1324,9 @@ class TripperBleManager(private val appContext: Context) {
             }
 
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                connectTimeoutJob?.cancel()
                 val bondState = try { gatt.device.bondState } catch (_: Exception) { BluetoothDevice.BOND_NONE }
-                appendDiagnostic("GATT link connected (status=0, bond=${formatBondState(bondState)})")
+                appendDiagnostic("BLE GATT link connected (status=0, bond=${formatBondState(bondState)})")
 
                 if (bondState == BluetoothDevice.BOND_BONDING) {
                     waitingForBondBeforeDiscovery = true
@@ -1135,49 +1334,62 @@ class TripperBleManager(private val appContext: Context) {
                         it.copy(
                             status = BleConnectionStatus.BONDING,
                             bondStateLabel = formatBondState(bondState),
-                            statusMessage = "Connected — waiting for 6-digit Pod PIN pairing to finish…"
+                            statusMessage = "Connected — finish entering 6-digit Pod PIN…"
                         )
                     }
+                    startBondWatchdog(gatt.device)
                 } else {
                     _state.update {
                         it.copy(
                             status = BleConnectionStatus.DISCOVERING_SERVICES,
                             bondStateLabel = formatBondState(bondState),
-                            statusMessage = "Link established — syncing Tripper GATT services…"
+                            statusMessage = "Link established — discovering Tripper Pod services…"
                         )
                     }
-                    beginMtuThenDiscovery(gatt)
+                    scheduleServiceDiscovery(gatt)
                 }
                 return
             }
 
-            // Disconnected or error status
             val wasConnected = _state.value.isConnected
             val detail = TripperProtocolEncoder.describeGattStatus(status)
             appendDiagnostic("GATT state=$newState status=$status ($detail)", isError = status != BluetoothGatt.GATT_SUCCESS)
 
-            if (status != BluetoothGatt.GATT_SUCCESS && !wasConnected && !activeAutoConnectMode) {
-                handleRetryOrFail(status, detail)
+            // During active PIN pairing, some pods momentarily cycle GATT link — do not treat as fatal!
+            if (waitingForBondBeforeConnect || waitingForBondBeforeDiscovery) {
+                appendDiagnostic("GATT cycled while PIN bonding is active — waiting for bond completion")
+                return
+            }
+
+            if (!wasConnected && !activeAutoConnectMode) {
+                val effectiveCode = if (status == BluetoothGatt.GATT_SUCCESS) 19 else status
+                val effectiveDetail = if (status == BluetoothGatt.GATT_SUCCESS) {
+                    "Pod closed the connection before setup finished — close official Royal Enfield app or tap Pair (PIN)."
+                } else {
+                    detail
+                }
+                handleRetryOrFail(effectiveCode, effectiveDetail)
                 return
             }
 
             val shouldAutoReconnect = autoReconnectEnabled && savedAddress.isNotBlank() && !userManuallyDisconnected
-            disconnectInternal(updateState = true, keepAutoReconnect = shouldAutoReconnect)
-            if (shouldAutoReconnect) {
-                armAutoReconnectForIgnition()
+            scope.launch {
+                disconnectInternal(updateState = true, keepAutoReconnect = shouldAutoReconnect)
+                if (shouldAutoReconnect) {
+                    armAutoReconnectForIgnition()
+                }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             if (activeGatt !== gatt) return
+            pendingMtuOp?.complete(status)
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 appendDiagnostic("Negotiated BLE MTU = $mtu bytes")
                 _state.update { it.copy(negotiatedMtu = mtu) }
             } else {
-                appendDiagnostic("MTU negotiation returned status $status (using default MTU 23)")
+                appendDiagnostic("MTU negotiation skipped by Pod (status $status, keeping MTU 23)")
             }
-            // Now that MTU callback has completed, safely run discoverServices()
-            triggerServiceDiscoveryOnce(gatt)
         }
 
         @SuppressLint("MissingPermission")
@@ -1185,18 +1397,18 @@ class TripperBleManager(private val appContext: Context) {
             if (activeGatt !== gatt) return
             connectTimeoutJob?.cancel()
 
-            if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
-                status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION
-            ) {
-                appendDiagnostic("Pod requires encrypted bond (status $status) — triggering PIN pairing")
+            if (BleConnectionSupport.isBondingRequiredError(status)) {
+                appendDiagnostic("Pod requires encrypted PIN bond (status $status) — triggering pairing")
                 waitingForBondBeforeDiscovery = true
+                autoBondTriedThisSession = true
                 _state.update {
                     it.copy(
                         status = BleConnectionStatus.BONDING,
-                        statusMessage = "Tripper Pod requires PIN pairing — accept prompt & enter 6-digit PIN…"
+                        statusMessage = "Tripper Pod requires PIN pairing — enter 6-digit PIN shown on Pod…"
                     )
                 }
                 mainHandler.post { runCatching { gatt.device.createBond() } }
+                startBondWatchdog(gatt.device)
                 return
             }
 
@@ -1209,48 +1421,60 @@ class TripperBleManager(private val appContext: Context) {
 
             val allChars = collectDiscoveredCharacteristics(gatt)
             val serviceCount = gatt.services.orEmpty().size
-            appendDiagnostic("Discovered $serviceCount services / ${allChars.size} characteristics (${allChars.count { it.isWritable }} writable)")
+            val bondState = try { gatt.device.bondState } catch (_: Exception) { BluetoothDevice.BOND_NONE }
+            appendDiagnostic("Discovered $serviceCount services / ${allChars.size} chars (${allChars.count { it.isWritable }} writable)")
 
             if (serviceCount == 0) {
-                appendDiagnostic("Zero services returned — refreshing cache & retrying", isError = true)
-                handleRetryOrFail(133, "Connected, but Pod returned 0 GATT services (stale cache or busy)")
+                if (bondState == BluetoothDevice.BOND_NONE && !autoBondTriedThisSession) {
+                    appendDiagnostic("0 services on unbonded Pod — requesting 6-digit PIN bond")
+                    waitingForBondBeforeDiscovery = true
+                    autoBondTriedThisSession = true
+                    _state.update {
+                        it.copy(
+                            status = BleConnectionStatus.BONDING,
+                            statusMessage = "Pairing required to unlock Tripper services — enter 6-digit PIN…"
+                        )
+                    }
+                    mainHandler.post { runCatching { gatt.device.createBond() } }
+                    startBondWatchdog(gatt.device)
+                    return
+                }
+                appendDiagnostic("Zero services returned — retrying with alternate BLE strategy", isError = true)
+                handleRetryOrFail(133, "Connected, but Pod returned 0 GATT services (close official RE app or unpair stale bond)")
                 return
             }
 
             val resolvedChar = resolveTxCharacteristic(gatt)
-            if (resolvedChar == null) {
-                _state.update {
-                    it.copy(
-                        status = BleConnectionStatus.ERROR,
-                        discoveredCharacteristics = allChars,
-                        statusMessage = "Connected ($serviceCount services), but no writable GATT characteristic found. Check GATT Inspector below."
-                    )
-                }
-                return
-            }
-
             txCharacteristic = resolvedChar
             batteryCharacteristic = gatt.getService(TripperProtocolEncoder.BATTERY_SERVICE_UUID)
                 ?.getCharacteristic(TripperProtocolEncoder.BATTERY_LEVEL_CHAR_UUID)
             telemetryNotifyCharacteristic = resolveTelemetryNotifyCharacteristic(gatt)
 
-            val bondLabel = try { formatBondState(gatt.device.bondState) } catch (_: Exception) { "Unknown" }
-            appendDiagnostic("Synced! Active TX=${resolvedChar.uuid} on service ${resolvedChar.service.uuid}")
+            val bondLabel = formatBondState(bondState)
+            if (resolvedChar != null) {
+                appendDiagnostic("Synced! Active TX=${resolvedChar.uuid} on service ${resolvedChar.service.uuid}")
+            } else {
+                appendDiagnostic("Connected ($serviceCount services) — no standard TX auto-matched; pick one in GATT Inspector")
+            }
 
             _state.update {
                 it.copy(
                     status = BleConnectionStatus.CONNECTED,
-                    activeServiceUuid = resolvedChar.service.uuid.toString(),
-                    activeCharacteristicUuid = resolvedChar.uuid.toString(),
+                    activeServiceUuid = resolvedChar?.service?.uuid?.toString(),
+                    activeCharacteristicUuid = resolvedChar?.uuid?.toString(),
                     discoveredCharacteristics = allChars,
                     bondStateLabel = bondLabel,
                     lastGattErrorCode = null,
                     isBatteryServiceSupported = batteryCharacteristic != null || telemetryNotifyCharacteristic != null,
-                    statusMessage = "Synced with ${it.connectedDeviceName ?: "Tripper Pod"}"
+                    statusMessage = if (resolvedChar != null) {
+                        "Synced with ${it.connectedDeviceName ?: "Tripper Pod"}"
+                    } else {
+                        "Connected ($serviceCount services) — open Troubleshooter to pick TX channel"
+                    }
                 )
             }
             refreshBondedDevices()
-            initializeBatteryMonitoring(gatt)
+            runPostConnectSetup(gatt)
             startRssiPolling(gatt)
         }
 
@@ -1258,15 +1482,15 @@ class TripperBleManager(private val appContext: Context) {
             pendingDescriptorOp?.complete(status)
         }
 
+        @SuppressLint("MissingPermission")
         override fun onCharacteristicWrite(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
-                status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION
-            ) {
-                appendDiagnostic("Write rejected (status $status) — Pod needs PIN pairing!", isError = true)
+            pendingWriteOp?.complete(status)
+            if (BleConnectionSupport.isBondingRequiredError(status)) {
+                appendDiagnostic("Write requires PIN bond (status $status) — triggering OS pairing", isError = true)
                 mainHandler.post { runCatching { gatt.device.createBond() } }
             }
         }
@@ -1322,6 +1546,69 @@ class TripperBleManager(private val appContext: Context) {
         }
     }
 
+    /**
+     * Optional post-connect optimization (MTU, balanced priority, Battery/Telemetry notifications).
+     * Runs strictly AFTER service discovery & CONNECTED state under gattOpMutex so it can never
+     * block or break initial Pod connection.
+     */
+    @SuppressLint("MissingPermission")
+    private fun runPostConnectSetup(gatt: BluetoothGatt) {
+        postConnectSetupJob?.cancel()
+        batteryPollJob?.cancel()
+        postConnectSetupJob = scope.launch {
+            delay(350L)
+            if (activeGatt !== gatt || !_state.value.isConnected) return@launch
+
+            // 1. Optional MTU upgrade (non-fatal if Pod ignores or rejects)
+            gattOpMutex.withLock {
+                if (activeGatt !== gatt || !hasBleScanPermissions()) return@withLock
+                val mtuDeferred = CompletableDeferred<Int>()
+                pendingMtuOp = mtuDeferred
+                val started = withContext(Dispatchers.Main.immediate) {
+                    runCatching { gatt.requestMtu(REQUESTED_MTU) }.getOrDefault(false)
+                }
+                try {
+                    if (started) {
+                        withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { mtuDeferred.await() }
+                    }
+                } finally {
+                    if (pendingMtuOp === mtuDeferred) pendingMtuOp = null
+                }
+            }
+
+            // 2. Balanced connection priority (avoids aggressive interval rejections on automotive pods)
+            withContext(Dispatchers.Main.immediate) {
+                runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
+            }
+            delay(150L)
+
+            // 3. Battery & Telemetry notifications
+            val batChar = batteryCharacteristic
+            if (batChar != null && hasBleScanPermissions() && activeGatt === gatt) {
+                if ((batChar.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                    enableNotificationsSuspending(gatt, batChar)
+                }
+                readCharacteristicSuspending(gatt, batChar)
+            }
+
+            val telemetryChar = telemetryNotifyCharacteristic
+            if (telemetryChar != null && telemetryChar != batChar && hasBleScanPermissions() && activeGatt === gatt) {
+                enableNotificationsSuspending(gatt, telemetryChar)
+            }
+
+            if (batChar != null) {
+                batteryPollJob = scope.launch {
+                    while (_state.value.isConnected && activeGatt === gatt) {
+                        delay(60_000L)
+                        if (_state.value.isConnected && hasBleScanPermissions() && activeGatt === gatt) {
+                            readCharacteristicSuspending(gatt, batChar)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun collectDiscoveredCharacteristics(gatt: BluetoothGatt): List<DiscoveredGattCharacteristic> {
         val result = mutableListOf<DiscoveredGattCharacteristic>()
         for (service in gatt.services.orEmpty()) {
@@ -1370,68 +1657,58 @@ class TripperBleManager(private val appContext: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun initializeBatteryMonitoring(gatt: BluetoothGatt) {
-        batteryPollJob?.cancel()
-        batteryPollJob = scope.launch {
-            delay(400L)
-            val batChar = batteryCharacteristic
-            if (batChar != null && hasBleScanPermissions() && activeGatt === gatt) {
-                if ((batChar.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
-                    enableNotificationsSuspending(gatt, batChar)
-                }
-                readCharacteristicSuspending(gatt, batChar)
-            }
-
-            val telemetryChar = telemetryNotifyCharacteristic
-            if (telemetryChar != null && telemetryChar != batChar && hasBleScanPermissions() && activeGatt === gatt) {
-                enableNotificationsSuspending(gatt, telemetryChar)
-            }
-
-            while (_state.value.isConnected && batChar != null && activeGatt === gatt) {
-                delay(60_000L)
-                if (_state.value.isConnected && hasBleScanPermissions() && activeGatt === gatt) {
-                    readCharacteristicSuspending(gatt, batChar)
-                }
-            }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
     private suspend fun enableNotificationsSuspending(gatt: BluetoothGatt, char: BluetoothGattCharacteristic) {
         val cccd = char.getDescriptor(TripperProtocolEncoder.CCCD_UUID) ?: return
-        val deferred = CompletableDeferred<Int>()
-        pendingDescriptorOp = deferred
-        try {
-            gatt.setCharacteristicNotification(char, true)
-            val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeDescriptor(cccd, value) == BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                cccd.value = value
-                @Suppress("DEPRECATION")
-                gatt.writeDescriptor(cccd)
+        gattOpMutex.withLock {
+            if (activeGatt !== gatt || !hasBleScanPermissions()) return
+            val deferred = CompletableDeferred<Int>()
+            pendingDescriptorOp = deferred
+            try {
+                val started = withContext(Dispatchers.Main.immediate) {
+                    gatt.setCharacteristicNotification(char, true)
+                    val value = if ((char.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 &&
+                        (char.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
+                    ) {
+                        BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                    } else {
+                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeDescriptor(cccd, value) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION")
+                        cccd.value = value
+                        @Suppress("DEPRECATION")
+                        gatt.writeDescriptor(cccd)
+                    }
+                }
+                if (started) {
+                    withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
+                }
+            } catch (_: Exception) {
+            } finally {
+                if (pendingDescriptorOp === deferred) pendingDescriptorOp = null
             }
-            if (started) {
-                withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
-            }
-        } catch (_: Exception) {
-        } finally {
-            if (pendingDescriptorOp === deferred) pendingDescriptorOp = null
         }
     }
 
     @SuppressLint("MissingPermission")
     private suspend fun readCharacteristicSuspending(gatt: BluetoothGatt, char: BluetoothGattCharacteristic) {
-        val deferred = CompletableDeferred<Int>()
-        pendingReadOp = deferred
-        try {
-            if (gatt.readCharacteristic(char)) {
-                withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
+        gattOpMutex.withLock {
+            if (activeGatt !== gatt || !hasBleScanPermissions()) return
+            val deferred = CompletableDeferred<Int>()
+            pendingReadOp = deferred
+            try {
+                val started = withContext(Dispatchers.Main.immediate) {
+                    gatt.readCharacteristic(char)
+                }
+                if (started) {
+                    withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
+                }
+            } catch (_: Exception) {
+            } finally {
+                if (pendingReadOp === deferred) pendingReadOp = null
             }
-        } catch (_: Exception) {
-        } finally {
-            if (pendingReadOp === deferred) pendingReadOp = null
         }
     }
 
@@ -1448,13 +1725,11 @@ class TripperBleManager(private val appContext: Context) {
     }
 
     private fun resolveTxCharacteristic(gatt: BluetoothGatt): BluetoothGattCharacteristic? {
-        // 1. Explicit user-configured Custom GATT UUID
         val customSvc = customServiceUuid
         val customChar = customTxCharUuid
         if (customSvc != null && customChar != null) {
             gatt.getService(customSvc)?.getCharacteristic(customChar)?.let { return it }
         }
-        // 2. Known Tripper / UART services
         gatt.getService(TripperProtocolEncoder.RE_TRIPPER_SERVICE_UUID)
             ?.getCharacteristic(TripperProtocolEncoder.RE_TRIPPER_TX_CHAR_UUID)
             ?.let { return it }
@@ -1468,7 +1743,6 @@ class TripperBleManager(private val appContext: Context) {
             ?.getCharacteristic(TripperProtocolEncoder.ALT_SERIAL_TX_CHAR_UUID)
             ?.let { return it }
 
-        // 3. First writable characteristic in a non-standard vendor/custom service (skip 0x1800/0x1801/0x180A/0x180F!)
         val vendorWritable = gatt.services.orEmpty()
             .filterNot { TripperProtocolEncoder.isStandardBluetoothSigInfrastructureService(it.uuid) }
             .flatMap { it.characteristics.orEmpty() }
@@ -1482,7 +1756,6 @@ class TripperBleManager(private val appContext: Context) {
         }?.let { return it }
         vendorWritable.firstOrNull()?.let { return it }
 
-        // 4. Last-resort fallback: any writable characteristic
         for (service in gatt.services.orEmpty()) {
             for (characteristic in service.characteristics.orEmpty()) {
                 val props = characteristic.properties
@@ -1494,15 +1767,17 @@ class TripperBleManager(private val appContext: Context) {
         return null
     }
 
-    // Public Android SDK only: no hidden reflection (Google Play Protect & strict API compliant)
-
     @SuppressLint("MissingPermission")
     private fun startRssiPolling(gatt: BluetoothGatt) {
         rssiPollJob?.cancel()
         rssiPollJob = scope.launch {
             while (_state.value.isConnected && activeGatt === gatt) {
                 try {
-                    if (hasBleScanPermissions()) gatt.readRemoteRssi()
+                    if (hasBleScanPermissions()) {
+                        withContext(Dispatchers.Main.immediate) {
+                            runCatching { gatt.readRemoteRssi() }
+                        }
+                    }
                 } catch (_: Exception) {
                 }
                 delay(5_000L)
@@ -1525,12 +1800,23 @@ class TripperBleManager(private val appContext: Context) {
         autoReconnectJob?.cancel()
         connectJob?.cancel()
         connectTimeoutJob?.cancel()
-        mtuFallbackJob?.cancel()
+        bondWatchdogJob?.cancel()
+        postConnectSetupJob?.cancel()
+        writePumpJob?.cancel()
+        writeChannel.close()
         try {
             appContext.unregisterReceiver(btStateReceiver)
         } catch (_: Exception) {
         }
-        stopScanInternal(updateState = false)
-        disconnectInternal(updateState = false, keepAutoReconnect = false)
+        if (hasBleScanPermissions()) {
+            mainHandler.post {
+                runCatching { bluetoothAdapter?.bluetoothLeScanner?.stopScan(leScanCallback) }
+                activeGatt?.let { gatt ->
+                    activeGatt = null
+                    runCatching { gatt.disconnect() }
+                    runCatching { gatt.close() }
+                }
+            }
+        }
     }
 }
