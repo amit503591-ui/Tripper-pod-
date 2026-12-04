@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Build
+import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
@@ -69,9 +70,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.routing.GpxCodec
 import com.example.domain.model.AppUpdateStatus
 import com.example.domain.model.EtaDisplayMode
 import com.example.domain.model.NightDisplayMode
+import com.example.domain.model.TripHistoryRecord
+import com.example.ui.components.GloveModeOverlay
 import com.example.ui.components.PermissionSetupModalSheet
 import com.example.ui.screens.CockpitScreen
 import com.example.ui.screens.NavigateScreen
@@ -93,10 +97,10 @@ private data class TopDestination(
 )
 
 private val TOP_DESTINATIONS = listOf(
-    TopDestination(ROUTE_COCKPIT, "Cockpit", Icons.Filled.Speed, Icons.Outlined.Speed),
+    TopDestination(ROUTE_COCKPIT, "Ride", Icons.Filled.Speed, Icons.Outlined.Speed),
     TopDestination(ROUTE_NAVIGATE, "Navigate", Icons.Filled.Navigation, Icons.Outlined.Navigation),
     TopDestination(ROUTE_TRIPS, "Trips", Icons.Filled.History, Icons.Outlined.History),
-    TopDestination(ROUTE_POD, "Pod BLE", Icons.Filled.Bluetooth, Icons.Outlined.Bluetooth)
+    TopDestination(ROUTE_POD, "Pod", Icons.Filled.Bluetooth, Icons.Outlined.Bluetooth)
 )
 
 @Composable
@@ -121,6 +125,7 @@ fun TripperSyncApp(
     val isBridgeConnected by viewModel.isBridgeConnected.collectAsStateWithLifecycle()
     val isOnline by viewModel.isDeviceOnline.collectAsStateWithLifecycle()
     val uiNotice by viewModel.uiNotice.collectAsStateWithLifecycle()
+    val isGloveModeActive by viewModel.isGloveModeActive.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -211,6 +216,82 @@ fun TripperSyncApp(
         viewModel.refreshSystemStatus()
     }
 
+    fun navigateToTab(route: String) {
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    var pendingExportTrip by remember { mutableStateOf<TripHistoryRecord?>(null) }
+
+    val voiceSearchLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                viewModel.setGloveMode(false)
+                viewModel.onVoiceSearchResult(spoken)
+                navigateToTab(ROUTE_NAVIGATE)
+            }
+        }
+    }
+
+    val importGpxLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importGpxFromUri(uri)
+        }
+    }
+
+    val exportGpxLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/gpx+xml")
+    ) { uri ->
+        val trip = pendingExportTrip
+        pendingExportTrip = null
+        if (uri != null && trip != null) {
+            viewModel.exportTripToUri(trip, uri)
+        }
+    }
+
+    fun launchVoiceDestinationSearch() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak destination to ride to")
+        }
+        try {
+            voiceSearchLauncher.launch(intent)
+        } catch (_: Exception) {
+            viewModel.postInfoMessage("Voice input unavailable on this device — type destination in Navigate")
+            navigateToTab(ROUTE_NAVIGATE)
+        }
+    }
+
+    fun launchImportGpx() {
+        try {
+            importGpxLauncher.launch(
+                arrayOf("application/gpx+xml", "application/xml", "text/xml", "application/octet-stream", "*/*")
+            )
+        } catch (_: Exception) {
+            viewModel.postInfoMessage("No file picker available to select GPX file")
+        }
+    }
+
+    fun launchExportTripGpx(trip: TripHistoryRecord) {
+        pendingExportTrip = trip
+        try {
+            exportGpxLauncher.launch(GpxCodec.suggestedExportFileName(trip))
+        } catch (_: Exception) {
+            pendingExportTrip = null
+            viewModel.postInfoMessage("Unable to open save dialog for GPX export")
+        }
+    }
+
     fun requestAllCorePermissions() {
         val perms = buildSet {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -265,14 +346,6 @@ fun TripperSyncApp(
             enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
         } catch (_: Exception) {
             viewModel.openAppDetailsSettings()
-        }
-    }
-
-    fun navigateToTab(route: String) {
-        navController.navigate(route) {
-            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
         }
     }
 
@@ -453,7 +526,24 @@ fun TripperSyncApp(
                                         } else {
                                             showPermissionSheet = true
                                         }
-                                    }
+                                    },
+                                    onOpenGloveMode = { viewModel.setGloveMode(true) },
+                                    onStartVoiceSearch = { launchVoiceDestinationSearch() },
+                                    onToggleVoicePrompts = {
+                                        viewModel.setVoicePromptsEnabled(!preferences.voicePromptsEnabled)
+                                    },
+                                    onSelectSavedPlace = { place ->
+                                        viewModel.selectSavedPlace(place)
+                                        navigateToTab(ROUTE_NAVIGATE)
+                                    },
+                                    onSaveCurrentGpsForSlot = { slot ->
+                                        viewModel.saveCurrentGpsAsPlace(slot)
+                                    },
+                                    onSearchFuelNearby = {
+                                        viewModel.searchFuelNearby()
+                                        navigateToTab(ROUTE_NAVIGATE)
+                                    },
+                                    onDeleteSavedPlace = viewModel::deleteSavedPlace
                                 )
                             }
 
@@ -463,14 +553,24 @@ fun TripperSyncApp(
                                     gpsFix = gpsFix,
                                     useImperialUnits = preferences.useImperialUnits,
                                     isOnline = isOnline,
+                                    savedPlaces = preferences.savedPlaces,
                                     recentDestinations = preferences.recentDestinations,
                                     onSearchQueryChange = viewModel::updateSearchQuery,
                                     onPerformSearch = viewModel::performDestinationSearch,
+                                    onStartVoiceSearch = { launchVoiceDestinationSearch() },
+                                    onImportGpxClick = { launchImportGpx() },
                                     onOriginQueryChange = viewModel::updateOriginSearchQuery,
                                     onPerformOriginSearch = viewModel::performOriginSearch,
                                     onSelectOrigin = viewModel::selectCustomOrigin,
                                     onUseGpsOrigin = viewModel::useGpsAsOrigin,
                                     onSelectDestination = viewModel::calculateRouteTo,
+                                    onSelectSavedPlace = viewModel::selectSavedPlace,
+                                    onSaveCurrentGpsForSlot = { slot -> viewModel.saveCurrentGpsAsPlace(slot) },
+                                    onSavePlannedDestinationForSlot = { slot ->
+                                        viewModel.savePlannedDestinationAsPlace(slot)
+                                    },
+                                    onSearchFuelNearby = viewModel::searchFuelNearby,
+                                    onDeleteSavedPlace = viewModel::deleteSavedPlace,
                                     onSelectRecent = viewModel::selectRecentDestination,
                                     onStartRide = {
                                         if (viewModel.startRideFromPlannedRoute()) {
@@ -491,12 +591,19 @@ fun TripperSyncApp(
                                 TripHistoryScreen(
                                     tripHistory = tripHistory,
                                     activeRecorder = activeTripRecorder,
+                                    maintenanceTasks = preferences.maintenanceTasks,
+                                    bikeBaseOdometerKm = preferences.bikeBaseOdometerKm,
                                     useImperialUnits = preferences.useImperialUnits,
                                     hasLocationPermission = permissionState.hasAnyLocationPermission,
                                     onStartFreeRide = viewModel::startManualTripRecording,
                                     onStopAndSaveTrip = viewModel::stopAndSaveActiveTrip,
+                                    onExportTripGpx = { trip -> launchExportTripGpx(trip) },
                                     onDeleteTrip = viewModel::deleteTripRecord,
                                     onClearAllTrips = viewModel::clearAllTripHistory,
+                                    onMarkMaintenanceDone = viewModel::markMaintenanceDone,
+                                    onAddMaintenanceTask = viewModel::addMaintenanceTask,
+                                    onDeleteMaintenanceTask = viewModel::deleteMaintenanceTask,
+                                    onUpdateBaseOdometerKm = viewModel::setBikeBaseOdometerKm,
                                     onRequestLocationPermission = { showPermissionSheet = true }
                                 )
                             }
@@ -562,6 +669,8 @@ fun TripperSyncApp(
                                     onSetEtaMode = viewModel::setEtaDisplayMode,
                                     onSetNightMode = viewModel::setNightDisplayMode,
                                     onSetAutoReconnect = viewModel::setAutoReconnectOnIgnition,
+                                    onSetAutoRecordOnPodConnect = viewModel::setAutoRecordTripOnPodConnect,
+                                    onSetVoicePromptsEnabled = viewModel::setVoicePromptsEnabled,
                                     onSetShowSpeedLimit = viewModel::setShowSpeedLimit,
                                     onSetSpeedAlertEnabled = viewModel::setSpeedAlertEnabled,
                                     onSetSpeedAlertToleranceKph = viewModel::setSpeedAlertToleranceKph,
@@ -581,6 +690,24 @@ fun TripperSyncApp(
                         }
                     }
                 }
+            }
+
+            // Full-Screen Glove-Friendly Riding Mode Overlay
+            if (isGloveModeActive) {
+                GloveModeOverlay(
+                    podDisplay = podDisplay,
+                    bleState = bleState,
+                    activeRoute = activeRoute,
+                    preferences = preferences,
+                    onToggleVoicePrompts = {
+                        viewModel.setVoicePromptsEnabled(!preferences.voicePromptsEnabled)
+                    },
+                    onVoiceSearch = { launchVoiceDestinationSearch() },
+                    onPrevStep = viewModel::inspectPreviousStep,
+                    onNextStep = viewModel::inspectNextStep,
+                    onStopNavigation = viewModel::stopRideNavigation,
+                    onExitGloveMode = { viewModel.setGloveMode(false) }
+                )
             }
 
             // Dedicated Permission Handling Modal Bottom Sheet Layer

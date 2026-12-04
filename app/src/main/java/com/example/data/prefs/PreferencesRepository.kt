@@ -4,21 +4,27 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.routing.GpxCodec
 import com.example.domain.model.ActiveRoute
 import com.example.domain.model.ClockTheme
 import com.example.domain.model.EtaDisplayMode
 import com.example.domain.model.GeoPoint
+import com.example.domain.model.MaintenanceTask
 import com.example.domain.model.ManeuverType
 import com.example.domain.model.NightDisplayMode
 import com.example.domain.model.PodDialTheme
 import com.example.domain.model.RouteStep
 import com.example.domain.model.SavedDestination
+import com.example.domain.model.SavedPlace
+import com.example.domain.model.SavedPlaceSlot
 import com.example.domain.model.TripHistoryRecord
 import com.example.domain.model.TripperPreferences
+import com.example.domain.model.defaultMaintenanceTasks
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.flow.Flow
@@ -70,7 +76,9 @@ data class TripHistoryItemPayload(
     val avgSpeedKph: Float,
     val maxSpeedKph: Float,
     val overspeedAlerts: Int = 0,
-    val sourceLabel: String = "Built-In GPS"
+    val sourceLabel: String = "Built-In GPS",
+    val trackLat: List<Double> = emptyList(),
+    val trackLon: List<Double> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -78,11 +86,42 @@ data class TripHistoryListPayload(
     val trips: List<TripHistoryItemPayload> = emptyList()
 )
 
+@JsonClass(generateAdapter = true)
+data class SavedPlacePayload(
+    val id: String,
+    val label: String,
+    val slotName: String,
+    val subtitle: String,
+    val latitude: Double,
+    val longitude: Double
+)
+
+@JsonClass(generateAdapter = true)
+data class SavedPlaceListPayload(
+    val places: List<SavedPlacePayload> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class MaintenanceTaskPayload(
+    val id: String,
+    val name: String,
+    val intervalKm: Int,
+    val lastServicedOdometerKm: Double,
+    val notes: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class MaintenanceTaskListPayload(
+    val tasks: List<MaintenanceTaskPayload> = emptyList()
+)
+
 class PreferencesRepository(private val appContext: Context) {
 
     private val moshi = Moshi.Builder().build()
     private val cachedRouteAdapter = moshi.adapter(CachedRoutePayload::class.java)
     private val tripHistoryAdapter = moshi.adapter(TripHistoryListPayload::class.java)
+    private val savedPlacesAdapter = moshi.adapter(SavedPlaceListPayload::class.java)
+    private val maintenanceAdapter = moshi.adapter(MaintenanceTaskListPayload::class.java)
 
     private object Keys {
         val USE_IMPERIAL = booleanPreferencesKey("use_imperial_units")
@@ -91,6 +130,8 @@ class PreferencesRepository(private val appContext: Context) {
         val ETA_DISPLAY_MODE = stringPreferencesKey("eta_display_mode")
         val NIGHT_DISPLAY_MODE = stringPreferencesKey("night_display_mode")
         val AUTO_RECONNECT_IGNITION = booleanPreferencesKey("auto_reconnect_ignition")
+        val AUTO_RECORD_ON_POD_CONNECT = booleanPreferencesKey("auto_record_on_pod_connect")
+        val VOICE_PROMPTS_ENABLED = booleanPreferencesKey("voice_prompts_enabled")
         val SHOW_SPEED_LIMIT = booleanPreferencesKey("show_speed_limit")
         val SPEED_ALERT_ENABLED = booleanPreferencesKey("speed_alert_enabled")
         val SPEED_ALERT_TOLERANCE_KPH = intPreferencesKey("speed_alert_tolerance_kph")
@@ -109,6 +150,9 @@ class PreferencesRepository(private val appContext: Context) {
         val OFFLINE_CACHED_ROUTE = stringPreferencesKey("offline_cached_route")
         val TRIP_HISTORY_JSON = stringPreferencesKey("trip_history_json")
         val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
+        val BIKE_BASE_ODOMETER_KM = doublePreferencesKey("bike_base_odometer_km")
+        val SAVED_PLACES_JSON = stringPreferencesKey("saved_places_json")
+        val MAINTENANCE_TASKS_JSON = stringPreferencesKey("maintenance_tasks_json")
     }
 
     val preferencesFlow: Flow<TripperPreferences> = appContext.tripperDataStore.data.map { prefs ->
@@ -128,6 +172,8 @@ class PreferencesRepository(private val appContext: Context) {
             etaDisplayMode = etaMode,
             nightDisplayMode = nightMode,
             autoReconnectOnIgnition = prefs[Keys.AUTO_RECONNECT_IGNITION] ?: true,
+            autoRecordTripOnPodConnect = prefs[Keys.AUTO_RECORD_ON_POD_CONNECT] ?: true,
+            voicePromptsEnabled = prefs[Keys.VOICE_PROMPTS_ENABLED] ?: true,
             showSpeedLimit = prefs[Keys.SHOW_SPEED_LIMIT] ?: true,
             speedAlertEnabled = prefs[Keys.SPEED_ALERT_ENABLED] ?: true,
             speedAlertToleranceKph = (prefs[Keys.SPEED_ALERT_TOLERANCE_KPH] ?: 3).coerceIn(0, 20),
@@ -143,6 +189,9 @@ class PreferencesRepository(private val appContext: Context) {
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
             showAllBleDevices = prefs[Keys.SHOW_ALL_BLE] ?: false,
             githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO] ?: "",
+            bikeBaseOdometerKm = (prefs[Keys.BIKE_BASE_ODOMETER_KM] ?: 0.0).coerceAtLeast(0.0),
+            savedPlaces = decodeSavedPlaces(prefs[Keys.SAVED_PLACES_JSON].orEmpty()),
+            maintenanceTasks = decodeMaintenanceTasks(prefs[Keys.MAINTENANCE_TASKS_JSON]),
             recentDestinations = decodeRecentDestinations(prefs[Keys.RECENT_DESTINATIONS].orEmpty())
         )
     }
@@ -173,6 +222,43 @@ class PreferencesRepository(private val appContext: Context) {
 
     suspend fun setAutoReconnectOnIgnition(enabled: Boolean) {
         appContext.tripperDataStore.edit { it[Keys.AUTO_RECONNECT_IGNITION] = enabled }
+    }
+
+    suspend fun setAutoRecordTripOnPodConnect(enabled: Boolean) {
+        appContext.tripperDataStore.edit { it[Keys.AUTO_RECORD_ON_POD_CONNECT] = enabled }
+    }
+
+    suspend fun setVoicePromptsEnabled(enabled: Boolean) {
+        appContext.tripperDataStore.edit { it[Keys.VOICE_PROMPTS_ENABLED] = enabled }
+    }
+
+    suspend fun setBikeBaseOdometerKm(odometerKm: Double) {
+        appContext.tripperDataStore.edit { it[Keys.BIKE_BASE_ODOMETER_KM] = odometerKm.coerceAtLeast(0.0) }
+    }
+
+    suspend fun upsertSavedPlace(place: SavedPlace) {
+        appContext.tripperDataStore.edit { prefs ->
+            val current = decodeSavedPlaces(prefs[Keys.SAVED_PLACES_JSON].orEmpty())
+            val filtered = current.filterNot { existing ->
+                existing.id == place.id ||
+                    (place.slot != SavedPlaceSlot.FAVORITE && existing.slot == place.slot)
+            }
+            val updated = (listOf(place) + filtered).take(12)
+            prefs[Keys.SAVED_PLACES_JSON] = encodeSavedPlaces(updated)
+        }
+    }
+
+    suspend fun deleteSavedPlace(id: String) {
+        appContext.tripperDataStore.edit { prefs ->
+            val current = decodeSavedPlaces(prefs[Keys.SAVED_PLACES_JSON].orEmpty())
+            prefs[Keys.SAVED_PLACES_JSON] = encodeSavedPlaces(current.filterNot { it.id == id })
+        }
+    }
+
+    suspend fun saveMaintenanceTasks(tasks: List<MaintenanceTask>) {
+        appContext.tripperDataStore.edit { prefs ->
+            prefs[Keys.MAINTENANCE_TASKS_JSON] = encodeMaintenanceTasks(tasks)
+        }
     }
 
     suspend fun setShowSpeedLimit(enabled: Boolean) {
@@ -336,6 +422,7 @@ class PreferencesRepository(private val appContext: Context) {
     private fun encodeTripHistory(records: List<TripHistoryRecord>): String {
         val payload = TripHistoryListPayload(
             trips = records.map { r ->
+                val compactTrack = GpxCodec.downsample(r.trackPoints, 250)
                 TripHistoryItemPayload(
                     id = r.id,
                     title = r.title,
@@ -348,7 +435,9 @@ class PreferencesRepository(private val appContext: Context) {
                     avgSpeedKph = r.avgSpeedKph,
                     maxSpeedKph = r.maxSpeedKph,
                     overspeedAlerts = r.overspeedAlerts,
-                    sourceLabel = r.sourceLabel
+                    sourceLabel = r.sourceLabel,
+                    trackLat = compactTrack.map { it.latitude },
+                    trackLon = compactTrack.map { it.longitude }
                 )
             }
         )
@@ -359,6 +448,7 @@ class PreferencesRepository(private val appContext: Context) {
         if (raw.isBlank()) return emptyList()
         return runCatching {
             tripHistoryAdapter.fromJson(raw)?.trips.orEmpty().map { item ->
+                val pts = item.trackLat.zip(item.trackLon) { lat, lon -> GeoPoint(lat, lon) }
                 TripHistoryRecord(
                     id = item.id,
                     title = item.title,
@@ -371,10 +461,74 @@ class PreferencesRepository(private val appContext: Context) {
                     avgSpeedKph = item.avgSpeedKph,
                     maxSpeedKph = item.maxSpeedKph,
                     overspeedAlerts = item.overspeedAlerts,
-                    sourceLabel = item.sourceLabel
+                    sourceLabel = item.sourceLabel,
+                    trackPoints = pts
                 )
             }
         }.getOrDefault(emptyList())
+    }
+
+    private fun encodeSavedPlaces(places: List<SavedPlace>): String =
+        savedPlacesAdapter.toJson(
+            SavedPlaceListPayload(
+                places = places.map {
+                    SavedPlacePayload(
+                        id = it.id,
+                        label = it.label,
+                        slotName = it.slot.name,
+                        subtitle = it.subtitle,
+                        latitude = it.latitude,
+                        longitude = it.longitude
+                    )
+                }
+            )
+        )
+
+    private fun decodeSavedPlaces(raw: String): List<SavedPlace> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            savedPlacesAdapter.fromJson(raw)?.places.orEmpty().map { p ->
+                SavedPlace(
+                    id = p.id,
+                    label = p.label,
+                    slot = SavedPlaceSlot.entries.firstOrNull { it.name == p.slotName } ?: SavedPlaceSlot.FAVORITE,
+                    subtitle = p.subtitle,
+                    latitude = p.latitude,
+                    longitude = p.longitude
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeMaintenanceTasks(tasks: List<MaintenanceTask>): String =
+        maintenanceAdapter.toJson(
+            MaintenanceTaskListPayload(
+                tasks = tasks.map {
+                    MaintenanceTaskPayload(
+                        id = it.id,
+                        name = it.name,
+                        intervalKm = it.intervalKm,
+                        lastServicedOdometerKm = it.lastServicedOdometerKm,
+                        notes = it.notes
+                    )
+                }
+            )
+        )
+
+    private fun decodeMaintenanceTasks(raw: String?): List<MaintenanceTask> {
+        if (raw == null) return defaultMaintenanceTasks()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            maintenanceAdapter.fromJson(raw)?.tasks.orEmpty().map { t ->
+                MaintenanceTask(
+                    id = t.id,
+                    name = t.name,
+                    intervalKm = t.intervalKm.coerceAtLeast(100),
+                    lastServicedOdometerKm = t.lastServicedOdometerKm.coerceAtLeast(0.0),
+                    notes = t.notes
+                )
+            }
+        }.getOrDefault(defaultMaintenanceTasks())
     }
 
     private fun encodeRecentDestinations(items: List<SavedDestination>): String =

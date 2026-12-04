@@ -198,12 +198,14 @@ data class TripHistoryRecord(
     val avgSpeedKph: Float,
     val maxSpeedKph: Float,
     val overspeedAlerts: Int = 0,
-    val sourceLabel: String = "Built-In GPS"
+    val sourceLabel: String = "Built-In GPS",
+    val trackPoints: List<GeoPoint> = emptyList()
 )
 
 data class ActiveTripRecorderState(
     val isRecording: Boolean = false,
     val isManualFreeRide: Boolean = false,
+    val isPodAutoTrip: Boolean = false,
     val title: String = "",
     val originName: String = "Current GPS",
     val destinationName: String = "Free Ride",
@@ -212,7 +214,8 @@ data class ActiveTripRecorderState(
     val elapsedSeconds: Long = 0L,
     val distanceMeters: Double = 0.0,
     val maxSpeedKph: Float = 0f,
-    val overspeedAlerts: Int = 0
+    val overspeedAlerts: Int = 0,
+    val trackPoints: List<GeoPoint> = emptyList()
 ) {
     val avgSpeedKph: Float
         get() = if (elapsedSeconds > 0L) {

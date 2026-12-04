@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,13 +27,16 @@ import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -56,12 +60,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.model.AppUpdateState
+import com.example.domain.model.AppUpdateStatus
 import com.example.domain.model.BleConnectionState
 import com.example.domain.model.BleConnectionStatus
 import com.example.domain.model.ClockTheme
@@ -119,6 +125,8 @@ fun PodBleScreen(
     onSetEtaMode: (EtaDisplayMode) -> Unit,
     onSetNightMode: (NightDisplayMode) -> Unit,
     onSetAutoReconnect: (Boolean) -> Unit,
+    onSetAutoRecordOnPodConnect: (Boolean) -> Unit,
+    onSetVoicePromptsEnabled: (Boolean) -> Unit,
     onSetShowSpeedLimit: (Boolean) -> Unit,
     onSetSpeedAlertEnabled: (Boolean) -> Unit,
     onSetSpeedAlertToleranceKph: (Int) -> Unit,
@@ -135,7 +143,16 @@ fun PodBleScreen(
     onOpenGitHubUrl: (String) -> Unit
 ) {
     var showUuidDialog by remember { mutableStateOf(false) }
-    var showPacketLog by remember { mutableStateOf(false) }
+    var showPermissionsSection by remember {
+        mutableStateOf(!permissionState.allCoreRidePermissionsGranted || !permissionState.isBluetoothEnabled)
+    }
+    var showDisplaySection by remember { mutableStateOf(false) }
+    var showUpdatesSection by remember {
+        mutableStateOf(appUpdateState.status is AppUpdateStatus.UpdateAvailable)
+    }
+    var showAdvancedSection by remember(bleState.status == BleConnectionStatus.ERROR) {
+        mutableStateOf(bleState.status == BleConnectionStatus.ERROR)
+    }
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -143,45 +160,26 @@ fun PodBleScreen(
     ) {
         LazyColumn(
             modifier = Modifier
-                .widthIn(max = 820.dp)
+                .widthIn(max = 780.dp)
                 .fillMaxSize()
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "Tripper Pod BLE & Ride Settings",
+                    text = "Tripper Pod",
                     style = MaterialTheme.typography.headlineMedium
                 )
-                Text(
-                    text = "Scan & pair your Royal Enfield Tripper Pod, configure ignition auto-reconnect, external map bridges, and pod themes.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
 
-            // Dedicated Bluetooth & Location Permission Handling Checklist
+            // 1. Unified Hero Pod Connection & Scan Card
             item {
-                PermissionChecklistCard(
-                    permissionState = permissionState,
-                    blePermanentlyDenied = blePermanentlyDenied,
-                    locationPermanentlyDenied = locationPermanentlyDenied,
-                    onRequestAllCore = onRequestAllCorePermissions,
-                    onRequestBluetooth = onRequestBlePermissions,
-                    onEnableBluetooth = onRequestEnableBluetooth,
-                    onRequestLocation = onRequestLocationPermissions,
-                    onOpenLocationSettings = onOpenLocationSettings,
-                    onRequestNotifications = onRequestNotificationPermission,
-                    onOpenAppSettings = onOpenAppSettings
-                )
-            }
-
-            // Active Connected Pod / Ignition Auto-Reconnect Status Card
-            item {
-                ConnectedPodCard(
+                PodHeroCard(
                     bleState = bleState,
                     preferences = preferences,
+                    onStartScan = onStartScan,
+                    onStopScan = onStopScan,
                     onReconnectSaved = onReconnectSavedPod,
                     onArmAutoReconnect = onArmAutoReconnect,
                     onDisconnect = onDisconnect,
@@ -191,116 +189,13 @@ fun PodBleScreen(
                 )
             }
 
-            // Live BLE Scanner Card
-            item {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), RoundedCornerShape(20.dp))
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "BLE Pod Scanner",
-                                    style = MaterialTheme.typography.titleLarge
-                                )
-                                Text(
-                                    text = bleState.statusMessage,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (bleState.isScanning || bleState.isConnectingOrSyncing) {
-                                CircularProgressIndicator(
-                                    strokeWidth = 2.5.dp,
-                                    color = CopperAmber,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                        }
-
-                        if (bleState.status == BleConnectionStatus.ERROR || bleState.status == BleConnectionStatus.BONDING) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Surface(
-                                color = if (bleState.status == BleConnectionStatus.ERROR) {
-                                    SignalCrimson.copy(alpha = 0.14f)
-                                } else {
-                                    CopperAmber.copy(alpha = 0.16f)
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = if (bleState.status == BleConnectionStatus.BONDING) {
-                                        "Check your Tripper Pod display for a 6-digit pairing PIN and confirm Android's Bluetooth pairing prompt."
-                                    } else {
-                                        bleState.statusMessage
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (bleState.status == BleConnectionStatus.ERROR) SignalCrimson else CopperAmber,
-                                    modifier = Modifier.padding(10.dp)
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = { if (bleState.isScanning) onStopScan() else onStartScan() },
-                                modifier = Modifier.weight(1f).height(48.dp).testTag("ble_scan_toggle_button")
-                            ) {
-                                Icon(
-                                    if (bleState.isScanning) Icons.AutoMirrored.Filled.BluetoothSearching else Icons.Filled.Bluetooth,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (bleState.isScanning) "Stop Scan" else "Scan for Tripper Pod")
-                            }
-                            OutlinedButton(
-                                onClick = { showUuidDialog = true },
-                                modifier = Modifier.height(48.dp).testTag("ble_uuid_config_button")
-                            ) {
-                                Icon(Icons.Filled.SettingsEthernet, contentDescription = "Custom GATT UUIDs", modifier = Modifier.size(18.dp))
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-                        SettingSwitchRow(
-                            title = "Show all BLE devices",
-                            subtitle = "Include unnamed or DIY ESP32/nRF52 Tripper receivers",
-                            checked = preferences.showAllBleDevices,
-                            onCheckedChange = onSetShowAllBle
-                        )
-                    }
-                }
-            }
-
-            // Already-Paired / Bonded Bluetooth Devices (essential when RE_DISP is already paired or stopped advertising)
+            // 2. Paired & Discovered Pods List (shown cleanly right below Hero Card)
             val relevantBonded = bleState.bondedDevices.filter {
                 preferences.showAllBleDevices || it.isLikelyTripper || it.isSystemConnected
             }
             if (relevantBonded.isNotEmpty()) {
                 item {
-                    Text(
-                        text = "ALREADY PAIRED IN ANDROID BLUETOOTH (${relevantBonded.size})",
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 10.sp,
-                        letterSpacing = 1.1.sp,
-                        color = PodMint,
-                        modifier = Modifier.padding(top = 4.dp, start = 4.dp)
-                    )
+                    SectionLabel("PAIRED DEVICES", PodMint)
                 }
                 items(relevantBonded, key = { "bonded_${it.address}" }) { device ->
                     ScannedDeviceRow(
@@ -312,17 +207,9 @@ fun PodBleScreen(
                 }
             }
 
-            // Discovered BLE Peripherals List
             if (bleState.discoveredDevices.isNotEmpty()) {
                 item {
-                    Text(
-                        text = "NEARBY BLE PODS FOUND (${bleState.discoveredDevices.size})",
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 10.sp,
-                        letterSpacing = 1.1.sp,
-                        color = CopperAmber,
-                        modifier = Modifier.padding(top = 4.dp, start = 4.dp)
-                    )
+                    SectionLabel("NEARBY PODS", CopperAmber)
                 }
                 items(bleState.discoveredDevices, key = { it.address }) { device ->
                     ScannedDeviceRow(
@@ -334,195 +221,181 @@ fun PodBleScreen(
                 }
             }
 
-            // Tripper Connection Troubleshooter, Handshake Log & GATT Characteristic Picker
-            item {
-                BleDiagnosticsSection(
-                    bleState = bleState,
-                    onOpenBluetoothSettings = onOpenBluetoothSettings,
-                    onSelectCharacteristic = onSelectGattCharacteristic
-                )
-            }
-
-            // External Map Bridge (Google Maps / Mappls / Waze) & Background Call / Music HUD Card
+            // 3. Essential Everyday Ride Settings (just 4 clear switches)
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(
-                            1.dp,
-                            if (isNotificationAccessGranted) PodMint.copy(alpha = 0.5f) else CopperAmber.copy(alpha = 0.5f),
-                            RoundedCornerShape(20.dp)
-                        )
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                Icon(
-                                    if (isNotificationAccessGranted) Icons.Filled.CheckCircle else Icons.Filled.NotificationsActive,
-                                    contentDescription = "Bridge Status",
-                                    tint = if (isNotificationAccessGranted) PodMint else CopperAmber,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text(
-                                        text = "Maps, Call & Music Ride Bridge",
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
-                                    Text(
-                                        text = if (isNotificationAccessGranted) {
-                                            if (isBridgeConnected) "Active · Listening for Google Maps, Mappls, Waze, Calls & Media"
-                                            else "Granted · Ready when maps or calls start"
-                                        } else {
-                                            "Grant Notification Access to mirror Google Maps/Mappls/Waze (online & offline) and show Caller Name + Answer HUD. On Android 13+ sideloaded APKs, enable App Info → ⋮ → Allow restricted settings first."
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        OutlinedButton(
-                            onClick = onOpenNotificationSettings,
-                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open_notification_access_button")
-                        ) {
-                            Text(
-                                if (isNotificationAccessGranted) "Manage Notification Access"
-                                else "Enable Notification Bridge"
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Essentials", style = MaterialTheme.typography.titleMedium)
+                        Spacer(modifier = Modifier.height(6.dp))
                         SettingSwitchRow(
-                            title = "Mirror Google Maps / Mappls / Waze",
-                            subtitle = "Works in both Online & Offline downloaded map modes",
+                            title = "Auto-connect on ignition",
+                            subtitle = "Links automatically when your bike turns on",
+                            checked = preferences.autoReconnectOnIgnition,
+                            onCheckedChange = onSetAutoReconnect
+                        )
+                        SettingSwitchRow(
+                            title = "Auto-record trips on Pod link",
+                            subtitle = "Starts & saves ride logs with ignition",
+                            checked = preferences.autoRecordTripOnPodConnect,
+                            onCheckedChange = onSetAutoRecordOnPodConnect
+                        )
+                        SettingSwitchRow(
+                            title = "Helmet voice prompts",
+                            subtitle = "Spoken turns over Bluetooth intercom or headset",
+                            checked = preferences.voicePromptsEnabled,
+                            onCheckedChange = onSetVoicePromptsEnabled
+                        )
+                        SettingSwitchRow(
+                            title = "Mirror Google Maps & Waze",
+                            subtitle = if (isNotificationAccessGranted) "Bridge active" else "Needs Notification Access below",
                             checked = preferences.externalBridgeEnabled,
                             onCheckedChange = onSetExternalBridge
                         )
                         SettingSwitchRow(
-                            title = "Caller Name & Answer HUD",
-                            subtitle = "Show caller name & Answer/Decline without interrupting nav",
-                            checked = preferences.showCallOverlay,
-                            onCheckedChange = onSetShowCallOverlay
+                            title = "Speed limit alerts",
+                            subtitle = "Show posted road limits and overspeed warning",
+                            checked = preferences.speedAlertEnabled,
+                            onCheckedChange = {
+                                onSetShowSpeedLimit(it)
+                                onSetSpeedAlertEnabled(it)
+                            }
                         )
                         SettingSwitchRow(
-                            title = "Background Music Controls",
-                            subtitle = "Show non-intrusive track & play/pause bar on Cockpit",
-                            checked = preferences.showMusicControls,
-                            onCheckedChange = onSetShowMusicControls
+                            title = "Use miles & mph",
+                            subtitle = "Off for km & km/h",
+                            checked = preferences.useImperialUnits,
+                            onCheckedChange = onSetImperialUnits
                         )
                     }
                 }
             }
 
-            // Customization: Night Mode, ETA Mode, Clock Themes, Bezel Finish & Speed Limit
+            // 4. Collapsible: Permissions & Maps Bridge
             item {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier.fillMaxWidth()
+                CollapsibleSettingsGroup(
+                    title = "Permissions & Maps Bridge",
+                    subtitle = if (permissionState.allCoreRidePermissionsGranted && isNotificationAccessGranted) {
+                        "All ready"
+                    } else if (!permissionState.allCoreRidePermissionsGranted) {
+                        "Bluetooth & GPS setup needed"
+                    } else {
+                        "Enable Maps & Call bridge"
+                    },
+                    icon = Icons.Filled.Security,
+                    accentColor = if (permissionState.allCoreRidePermissionsGranted) PodMint else CopperAmber,
+                    expanded = showPermissionsSection,
+                    onToggle = { showPermissionsSection = !showPermissionsSection }
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Pod Display & Ride Customization", style = MaterialTheme.typography.titleLarge)
+                    PermissionChecklistCard(
+                        permissionState = permissionState,
+                        blePermanentlyDenied = blePermanentlyDenied,
+                        locationPermanentlyDenied = locationPermanentlyDenied,
+                        onRequestAllCore = onRequestAllCorePermissions,
+                        onRequestBluetooth = onRequestBlePermissions,
+                        onEnableBluetooth = onRequestEnableBluetooth,
+                        onRequestLocation = onRequestLocationPermissions,
+                        onOpenLocationSettings = onOpenLocationSettings,
+                        onRequestNotifications = onRequestNotificationPermission,
+                        onOpenAppSettings = onOpenAppSettings
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = onOpenNotificationSettings,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open_notification_access_button")
+                    ) {
+                        Text(
+                            if (isNotificationAccessGranted) {
+                                if (isBridgeConnected) "Maps & Call Bridge Active" else "Manage Notification Access"
+                            } else {
+                                "Enable Google Maps / Call Bridge"
+                            }
+                        )
+                    }
+                }
+            }
 
-                        // Night Mode
+            // 5. Collapsible: Display & Themes
+            item {
+                CollapsibleSettingsGroup(
+                    title = "Display & Themes",
+                    subtitle = "${preferences.dialTheme.displayName} · ${preferences.nightDisplayMode.displayName}",
+                    icon = Icons.Filled.Palette,
+                    accentColor = CopperAmber,
+                    expanded = showDisplaySection,
+                    onToggle = { showDisplaySection = !showDisplaySection }
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         ChipGroupSection(
-                            label = "NIGHT & DISPLAY MODE",
+                            label = "DISPLAY MODE",
                             entries = NightDisplayMode.entries,
                             selected = preferences.nightDisplayMode,
                             titleOf = { it.displayName },
                             onSelect = onSetNightMode
                         )
-
-                        // Customizable ETA Mode
                         ChipGroupSection(
-                            label = "ETA MODE (TIME & DISTANCE)",
+                            label = "ETA FORMAT",
                             entries = EtaDisplayMode.entries,
                             selected = preferences.etaDisplayMode,
                             titleOf = { it.displayName },
                             onSelect = onSetEtaMode
                         )
-
-                        // Standby Clock Themes
                         ChipGroupSection(
-                            label = "DEFAULT CLOCK THEME (WHEN IDLE)",
+                            label = "CLOCK FACE",
                             entries = ClockTheme.entries,
                             selected = preferences.clockTheme,
                             titleOf = { it.displayName },
                             onSelect = onSetClockTheme
                         )
-
-                        // Pod Bezel Finish (8 Custom Themes with Color Swatches)
                         ChipGroupSection(
-                            label = "TRIPPER POD CUSTOM BEZEL THEMES (${PodDialTheme.entries.size})",
+                            label = "POD BEZEL",
                             entries = PodDialTheme.entries,
                             selected = preferences.dialTheme,
                             titleOf = { it.displayName },
                             swatchColorOf = { Color(it.previewHex) },
                             onSelect = onSetDialTheme
                         )
-
-                        // Speed Limit Overspeed Tolerance Buffer
                         if (preferences.showSpeedLimit && preferences.speedAlertEnabled) {
                             ChipGroupSection(
-                                label = "SPEED ALERT BUFFER TOLERANCE",
+                                label = "SPEED ALERT BUFFER",
                                 entries = listOf(0, 3, 5, 10),
                                 selected = preferences.speedAlertToleranceKph,
-                                titleOf = { if (it == 0) "Exact Limit" else "+$it km/h" },
+                                titleOf = { if (it == 0) "Exact" else "+$it km/h" },
                                 onSelect = onSetSpeedAlertToleranceKph
                             )
                         }
-
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
                         SettingSwitchRow(
-                            title = "Auto-Reconnect on Bike Ignition",
-                            subtitle = "Automatically links when your Royal Enfield turns ON",
-                            checked = preferences.autoReconnectOnIgnition,
-                            onCheckedChange = onSetAutoReconnect
+                            title = "Caller banner on ride screen",
+                            subtitle = "Answer or decline without leaving navigation",
+                            checked = preferences.showCallOverlay,
+                            onCheckedChange = onSetShowCallOverlay
                         )
                         SettingSwitchRow(
-                            title = "Show Road Speed Limit",
-                            subtitle = "Live OSM posted speed limit badge on the Pod rim",
-                            checked = preferences.showSpeedLimit,
-                            onCheckedChange = onSetShowSpeedLimit
+                            title = "Music controls while playing",
+                            subtitle = "Shows compact bar only when audio is active",
+                            checked = preferences.showMusicControls,
+                            onCheckedChange = onSetShowMusicControls
                         )
                         SettingSwitchRow(
-                            title = "Visual Overspeed Alert & Notification",
-                            subtitle = "Pulsing Pod halo, Cockpit warning banner & heads-up alert when exceeding GPS speed limit",
-                            checked = preferences.speedAlertEnabled,
-                            onCheckedChange = onSetSpeedAlertEnabled
-                        )
-                        SettingSwitchRow(
-                            title = "Imperial Units (mi / mph)",
-                            subtitle = "Switch between km/h and mph on Pod & Cockpit",
-                            checked = preferences.useImperialUnits,
-                            onCheckedChange = onSetImperialUnits
-                        )
-                        SettingSwitchRow(
-                            title = "Auto-Reroute When Off-Course",
-                            subtitle = "Recalculates via OSRM when online",
+                            title = "Auto-reroute when off course",
+                            subtitle = "Recalculates route automatically",
                             checked = preferences.autoReroute,
                             onCheckedChange = onSetAutoReroute
                         )
                         SettingSwitchRow(
-                            title = "Sync Clock When Idle",
-                            subtitle = "Keeps Pod clock accurate when not navigating",
+                            title = "Keep Pod clock synced",
+                            subtitle = "Updates idle clock time automatically",
                             checked = preferences.syncClockWhenIdle,
                             onCheckedChange = onSetSyncClockIdle
                         )
                         SettingSwitchRow(
-                            title = "Keep Screen Awake on Cockpit",
-                            subtitle = "Prevents screen timeout while mounted on handlebars",
+                            title = "Keep screen awake",
+                            subtitle = "Prevents dimming while mounted",
                             checked = preferences.keepScreenOn,
                             onCheckedChange = onSetKeepScreenOn
                         )
@@ -530,72 +403,87 @@ fun PodBleScreen(
                 }
             }
 
-            // Live BLE Protocol Packet Inspector
+            // 6. Collapsible: App Updates
             item {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable { showPacketLog = !showPacketLog }
+                val hasUpdate = appUpdateState.status is AppUpdateStatus.UpdateAvailable
+                CollapsibleSettingsGroup(
+                    title = "App Updates",
+                    subtitle = if (hasUpdate) "New signed release available" else "Version ${appUpdateState.currentVersionName}",
+                    icon = Icons.Filled.SystemUpdate,
+                    accentColor = if (hasUpdate) PodMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    expanded = showUpdatesSection,
+                    onToggle = { showUpdatesSection = !showUpdatesSection }
                 ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    AppUpdateSection(
+                        updateState = appUpdateState,
+                        onSaveRepository = onSaveGithubUpdateRepo,
+                        onCheckForUpdates = onCheckForUpdates,
+                        onOpenGitHubUrl = onOpenGitHubUrl
+                    )
+                }
+            }
+
+            // 7. Collapsible: Advanced & Connection Troubleshooter
+            item {
+                CollapsibleSettingsGroup(
+                    title = "Troubleshooter & Advanced BLE",
+                    subtitle = if (bleState.status == BleConnectionStatus.ERROR) {
+                        "Tap for GATT logs & Bluetooth fix"
+                    } else {
+                        "GATT inspector, custom UUIDs & packet log"
+                    },
+                    icon = Icons.Filled.Build,
+                    accentColor = if (bleState.status == BleConnectionStatus.ERROR) SignalCrimson else MaterialTheme.colorScheme.onSurfaceVariant,
+                    expanded = showAdvancedSection,
+                    onToggle = { showAdvancedSection = !showAdvancedSection }
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        BleDiagnosticsSection(
+                            bleState = bleState,
+                            onOpenBluetoothSettings = onOpenBluetoothSettings,
+                            onSelectCharacteristic = onSelectGattCharacteristic
+                        )
+
+                        SettingSwitchRow(
+                            title = "Show all Bluetooth devices",
+                            subtitle = "Include unnamed or DIY ESP32/nRF52 receivers",
+                            checked = preferences.showAllBleDevices,
+                            onCheckedChange = onSetShowAllBle
+                        )
+
+                        OutlinedButton(
+                            onClick = { showUuidDialog = true },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("ble_uuid_config_button")
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.Code, contentDescription = null, tint = CopperAmber, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Live BLE Packet Telemetry (${bleState.packetHistory.size})", style = MaterialTheme.typography.titleSmall)
-                            }
-                            Text(
-                                text = if (showPacketLog) "HIDE" else "INSPECT",
-                                fontFamily = JetBrainsMonoFamily,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            Icon(Icons.Filled.SettingsEthernet, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Custom GATT UUIDs")
                         }
 
-                        if (showPacketLog) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            if (bleState.packetHistory.isEmpty()) {
-                                Text(
-                                    text = "No frames encoded yet. Tap 'Send Turn Pulse' or start navigation to inspect raw BLE GATT hex packets.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            } else {
-                                val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
-                                bleState.packetHistory.take(8).forEach { pkt ->
-                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text(
-                                                text = "${fmt.format(Date(pkt.timestampMs))} · ${pkt.label}",
-                                                fontFamily = JetBrainsMonoFamily,
-                                                fontSize = 10.sp,
-                                                color = if (pkt.deliveredOverBle) PodMint else CopperAmber
-                                            )
-                                            Text(
-                                                text = if (pkt.deliveredOverBle) "TX ${pkt.byteCount}B" else "LOCAL ${pkt.byteCount}B",
-                                                fontFamily = JetBrainsMonoFamily,
-                                                fontSize = 10.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        Text(
-                                            text = pkt.hexPayload,
-                                            fontFamily = JetBrainsMonoFamily,
-                                            fontSize = 10.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        if (bleState.packetHistory.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text(
+                                text = "RECENT BLE PACKETS (${bleState.packetHistory.size})",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+                            bleState.packetHistory.take(5).forEach { pkt ->
+                                Column(modifier = Modifier.padding(vertical = 2.dp)) {
+                                    Text(
+                                        text = "${fmt.format(Date(pkt.timestampMs))} · ${pkt.label} (${pkt.byteCount}B)",
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 10.sp,
+                                        color = if (pkt.deliveredOverBle) PodMint else CopperAmber
+                                    )
+                                    Text(
+                                        text = pkt.hexPayload,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 9.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                         }
@@ -603,24 +491,7 @@ fun PodBleScreen(
                 }
             }
 
-            // Play-Protect-compliant GitHub Releases App Update Checker
-            item {
-                AppUpdateSection(
-                    updateState = appUpdateState,
-                    onSaveRepository = onSaveGithubUpdateRepo,
-                    onCheckForUpdates = onCheckForUpdates,
-                    onOpenGitHubUrl = onOpenGitHubUrl
-                )
-            }
-
-            item {
-                Text(
-                    text = "Independent BLE navigation companion for Royal Enfield Tripper Pod & compatible UART displays.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 20.dp)
-                )
-            }
+            item { Spacer(modifier = Modifier.height(20.dp)) }
         }
     }
 
@@ -638,9 +509,11 @@ fun PodBleScreen(
 }
 
 @Composable
-private fun ConnectedPodCard(
+private fun PodHeroCard(
     bleState: BleConnectionState,
     preferences: TripperPreferences,
+    onStartScan: () -> Unit,
+    onStopScan: () -> Unit,
     onReconnectSaved: () -> Unit,
     onArmAutoReconnect: () -> Unit,
     onDisconnect: () -> Unit,
@@ -650,16 +523,20 @@ private fun ConnectedPodCard(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(22.dp),
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                1.dp,
-                if (bleState.isConnected) PodMint.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
-                RoundedCornerShape(20.dp)
+                width = 1.dp,
+                color = when {
+                    bleState.isConnected -> PodMint.copy(alpha = 0.6f)
+                    bleState.status == BleConnectionStatus.ERROR -> SignalCrimson.copy(alpha = 0.6f)
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                },
+                shape = RoundedCornerShape(22.dp)
             )
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(18.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -669,7 +546,7 @@ private fun ConnectedPodCard(
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(42.dp)
+                            .size(46.dp)
                             .clip(CircleShape)
                             .background(
                                 if (bleState.isConnected) PodMint.copy(alpha = 0.16f)
@@ -677,8 +554,8 @@ private fun ConnectedPodCard(
                             )
                     ) {
                         Icon(
-                            if (bleState.isConnected) Icons.Filled.BluetoothConnected else Icons.Filled.Bluetooth,
-                            contentDescription = "Pod Connection",
+                            imageVector = if (bleState.isConnected) Icons.Filled.BluetoothConnected else Icons.Filled.Bluetooth,
+                            contentDescription = "Tripper Pod Status",
                             tint = if (bleState.isConnected) PodMint else CopperAmber
                         )
                     }
@@ -686,93 +563,190 @@ private fun ConnectedPodCard(
                     Column {
                         Text(
                             text = bleState.connectedDeviceName
-                                ?: preferences.savedPodName.ifBlank { "No Pod Paired Yet" },
+                                ?: preferences.savedPodName.ifBlank { "No Pod Connected" },
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val addr = bleState.connectedDeviceAddress ?: preferences.savedPodAddress
-                        val meta = if (bleState.isConnected) {
-                            val batText = bleState.podBatteryPercent?.let { " · Bat $it%" } ?: ""
-                            "MTU ${bleState.negotiatedMtu} · TX ${bleState.packetsTransmitted} pkts" +
-                                (bleState.rssiDbm?.let { " · ${it}dBm" } ?: "") + batText
-                        } else if (bleState.isWaitingForBike) {
-                            "Armed · Waiting for bike ignition ON"
-                        } else if (addr.isNotBlank()) {
-                            "Saved MAC: $addr"
-                        } else {
-                            "Turn bike ignition ON and tap Scan below"
-                        }
                         Text(
-                            text = meta,
+                            text = if (bleState.isConnected) {
+                                val bat = bleState.podBatteryPercent?.let { " · Battery $it%" } ?: ""
+                                "Connected$bat"
+                            } else {
+                                bleState.statusMessage
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (bleState.isConnected) PodMint else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = when {
+                                bleState.isConnected -> PodMint
+                                bleState.status == BleConnectionStatus.ERROR -> SignalCrimson
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                         )
                     }
                 }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onSyncClock,
-                    modifier = Modifier.weight(1f).height(48.dp).testTag("sync_clock_button")
-                ) {
-                    Text("Sync Clock", fontSize = 13.sp)
-                }
-                OutlinedButton(
-                    onClick = onSendTestPulse,
-                    modifier = Modifier.weight(1f).height(48.dp).testTag("send_turn_pulse_button")
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text("Turn Pulse", fontSize = 13.sp)
+                if (bleState.isScanning || bleState.isConnectingOrSyncing) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.5.dp,
+                        color = CopperAmber,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
+
+            if (bleState.status == BleConnectionStatus.BONDING) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Enter the 6-digit PIN shown on your Tripper Pod display when Android prompts.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CopperAmber
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             if (bleState.isConnected) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Button(
-                    onClick = onDisconnect,
-                    colors = ButtonDefaults.buttonColors(containerColor = SignalCrimson, contentColor = GaugeIvory),
-                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("disconnect_pod_button")
-                ) {
-                    Text("Disconnect Tripper Pod")
-                }
-            } else if (preferences.savedPodAddress.isNotBlank()) {
-                Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Button(
-                        onClick = onReconnectSaved,
-                        modifier = Modifier.weight(1f).height(48.dp).testTag("reconnect_saved_pod_button")
+                    OutlinedButton(
+                        onClick = onSyncClock,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("sync_clock_button")
+                    ) { Text("Sync Clock") }
+                    OutlinedButton(
+                        onClick = onSendTestPulse,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("send_turn_pulse_button")
                     ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Reconnect")
+                        Text("Test Turn")
                     }
-                    OutlinedButton(
-                        onClick = onArmAutoReconnect,
-                        modifier = Modifier.height(48.dp).testTag("arm_ignition_wait_button")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = onDisconnect,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = SignalCrimson, contentColor = GaugeIvory),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("disconnect_pod_button")
+                ) {
+                    Text("Disconnect")
+                }
+            } else {
+                Button(
+                    onClick = { if (bleState.isScanning) onStopScan() else onStartScan() },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().height(52.dp).testTag("ble_scan_toggle_button")
+                ) {
+                    Icon(
+                        if (bleState.isScanning) Icons.AutoMirrored.Filled.BluetoothSearching else Icons.Filled.Bluetooth,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (bleState.isScanning) "Stop Searching" else "Find Tripper Pod")
+                }
+
+                if (preferences.savedPodAddress.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Auto-Wait")
-                    }
-                    OutlinedButton(
-                        onClick = onForgetSaved,
-                        modifier = Modifier.height(48.dp).testTag("forget_saved_pod_button")
-                    ) {
-                        Icon(Icons.Filled.DeleteOutline, contentDescription = "Forget Saved Pod", modifier = Modifier.size(18.dp))
+                        OutlinedButton(
+                            onClick = onReconnectSaved,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("reconnect_saved_pod_button")
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Reconnect")
+                        }
+                        OutlinedButton(
+                            onClick = onArmAutoReconnect,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.height(48.dp).testTag("arm_ignition_wait_button")
+                        ) { Text("Auto-Wait") }
+                        OutlinedButton(
+                            onClick = onForgetSaved,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.height(48.dp).testTag("forget_saved_pod_button")
+                        ) {
+                            Icon(Icons.Filled.DeleteOutline, contentDescription = "Forget Saved Pod", modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun CollapsibleSettingsGroup(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accentColor: Color,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggle),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(title, style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(14.dp))
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String, color: Color) {
+    Text(
+        text = text,
+        fontFamily = JetBrainsMonoFamily,
+        fontSize = 10.sp,
+        letterSpacing = 1.1.sp,
+        color = color,
+        modifier = Modifier.padding(start = 4.dp)
+    )
 }
 
 @Composable
@@ -784,13 +758,13 @@ private fun ScannedDeviceRow(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         modifier = Modifier
             .fillMaxWidth()
             .border(
                 1.dp,
-                if (device.isLikelyTripper) CopperAmber.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant,
-                RoundedCornerShape(14.dp)
+                if (device.isLikelyTripper) CopperAmber.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
+                RoundedCornerShape(16.dp)
             )
             .testTag("scanned_device_row")
     ) {
@@ -826,7 +800,7 @@ private fun ScannedDeviceRow(
                     }
                     if (device.isBonded) {
                         Text(
-                            text = if (device.isSystemConnected) "OS LINKED" else "PAIRED",
+                            text = if (device.isSystemConnected) "LINKED" else "PAIRED",
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
@@ -862,18 +836,16 @@ private fun ScannedDeviceRow(
                 if (!device.isBonded && !isCurrentlyConnected) {
                     OutlinedButton(
                         onClick = onPairAndConnect,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.height(48.dp)
-                    ) {
-                        Text("Pair", fontSize = 12.sp)
-                    }
+                    ) { Text("Pair", fontSize = 12.sp) }
                 }
                 Button(
                     onClick = onConnect,
                     enabled = !isCurrentlyConnected,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.height(48.dp)
-                ) {
-                    Text(if (isCurrentlyConnected) "Synced" else "Connect", fontSize = 12.sp)
-                }
+                ) { Text(if (isCurrentlyConnected) "Synced" else "Connect", fontSize = 12.sp) }
             }
         }
     }
@@ -893,7 +865,7 @@ private fun <T> ChipGroupSection(
             text = label,
             fontFamily = JetBrainsMonoFamily,
             fontSize = 10.sp,
-            letterSpacing = 1.1.sp,
+            letterSpacing = 1.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(modifier = Modifier.height(6.dp))
@@ -935,7 +907,7 @@ private fun SettingSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -959,11 +931,11 @@ private fun CustomUuidDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Custom Tripper GATT UUIDs") },
+        title = { Text("Custom GATT UUIDs") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Leave blank to auto-detect Royal Enfield FFE0/FFE1 or Nordic UART Service.",
+                    text = "Leave blank for automatic Tripper Pod detection.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(

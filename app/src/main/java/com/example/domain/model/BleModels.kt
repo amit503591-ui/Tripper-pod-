@@ -139,6 +139,8 @@ data class TripperPreferences(
     val etaDisplayMode: EtaDisplayMode = EtaDisplayMode.TIME_AND_DISTANCE,
     val nightDisplayMode: NightDisplayMode = NightDisplayMode.COCKPIT_DARK,
     val autoReconnectOnIgnition: Boolean = true,
+    val autoRecordTripOnPodConnect: Boolean = true,
+    val voicePromptsEnabled: Boolean = true,
     val showSpeedLimit: Boolean = true,
     val speedAlertEnabled: Boolean = true,
     val speedAlertToleranceKph: Int = 3,
@@ -154,5 +156,8 @@ data class TripperPreferences(
     val keepScreenOn: Boolean = true,
     val showAllBleDevices: Boolean = false,
     val githubUpdateRepo: String = "",
+    val bikeBaseOdometerKm: Double = 0.0,
+    val savedPlaces: List<SavedPlace> = emptyList(),
+    val maintenanceTasks: List<MaintenanceTask> = defaultMaintenanceTasks(),
     val recentDestinations: List<SavedDestination> = emptyList()
 )

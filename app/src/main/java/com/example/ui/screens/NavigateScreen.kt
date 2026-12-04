@@ -1,7 +1,7 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -23,15 +23,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -43,6 +44,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,14 +65,16 @@ import com.example.domain.model.GpsFix
 import com.example.domain.model.PlaceResult
 import com.example.domain.model.RouteStep
 import com.example.domain.model.SavedDestination
+import com.example.domain.model.SavedPlace
+import com.example.domain.model.SavedPlaceSlot
 import com.example.ui.NavigationPlannerState
 import com.example.ui.components.ManeuverArrowCanvas
 import com.example.ui.components.RouteMapCanvas
+import com.example.ui.components.SavePlaceSlotDialog
+import com.example.ui.components.SavedPlacesShortcutRow
 import com.example.ui.theme.CopperAmber
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PodMint
-import com.example.ui.theme.SignalCrimson
-import java.util.Locale
 
 @Composable
 fun NavigateScreen(
@@ -78,14 +82,22 @@ fun NavigateScreen(
     gpsFix: GpsFix,
     useImperialUnits: Boolean,
     isOnline: Boolean,
+    savedPlaces: List<SavedPlace>,
     recentDestinations: List<SavedDestination>,
     onSearchQueryChange: (String) -> Unit,
     onPerformSearch: () -> Unit,
+    onStartVoiceSearch: () -> Unit,
+    onImportGpxClick: () -> Unit,
     onOriginQueryChange: (String) -> Unit,
     onPerformOriginSearch: () -> Unit,
     onSelectOrigin: (PlaceResult) -> Unit,
     onUseGpsOrigin: () -> Unit,
     onSelectDestination: (PlaceResult) -> Unit,
+    onSelectSavedPlace: (SavedPlace) -> Unit,
+    onSaveCurrentGpsForSlot: (SavedPlaceSlot) -> Unit,
+    onSavePlannedDestinationForSlot: (SavedPlaceSlot) -> Unit,
+    onSearchFuelNearby: () -> Unit,
+    onDeleteSavedPlace: (String) -> Unit,
     onSelectRecent: (SavedDestination) -> Unit,
     onStartRide: () -> Unit,
     onLoadOfflineRoute: () -> Unit,
@@ -94,6 +106,8 @@ fun NavigateScreen(
     onRequestLocationPermission: () -> Unit
 ) {
     var editingOrigin by remember { mutableStateOf(false) }
+    var showSteps by remember { mutableStateOf(false) }
+    var showSavePlaceDialog by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -101,206 +115,21 @@ fun NavigateScreen(
     ) {
         LazyColumn(
             modifier = Modifier
-                .widthIn(max = 800.dp)
+                .widthIn(max = 760.dp)
                 .fillMaxSize()
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "Plan Ride & Turn-by-Turn Sync",
+                    text = "Navigate",
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onBackground
                 )
-                Text(
-                    text = "Navigate built-in (online & cached offline) or mirror Google Maps, Mappls, and Waze directly to your Tripper Pod.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
 
-            // Offline Banner + Instant Cached Route Launcher
-            if (!isOnline || planner.hasOfflineCachedRoute) {
-                item {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(
-                                1.dp,
-                                if (!isOnline) CopperAmber else PodMint.copy(alpha = 0.45f),
-                                RoundedCornerShape(16.dp)
-                            )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = if (!isOnline) Icons.Filled.WifiOff else Icons.Filled.DownloadDone,
-                                    contentDescription = "Offline Cache Status",
-                                    tint = if (!isOnline) CopperAmber else PodMint,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text(
-                                        text = if (!isOnline) "Offline Mode Active" else "Offline Route Cached",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = planner.offlineCachedRouteTitle.ifBlank {
-                                            "Google Maps / Mappls offline notifications still sync automatically"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                            if (planner.hasOfflineCachedRoute) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                OutlinedButton(
-                                    onClick = onLoadOfflineRoute,
-                                    modifier = Modifier.height(48.dp).testTag("resume_offline_route_button")
-                                ) {
-                                    Text("Ride Offline")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Origin Selector Strip (Live GPS vs Custom Starting Point)
-            item {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                Icon(
-                                    Icons.Filled.MyLocation,
-                                    contentDescription = "Start Point",
-                                    tint = if (planner.useGpsOrigin && gpsFix.hasFix) PodMint else CopperAmber,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column {
-                                    Text(
-                                        text = if (planner.useGpsOrigin) "START · CURRENT GPS" else "START · ${planner.customOrigin?.shortName?.uppercase() ?: "CUSTOM"}",
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontSize = 10.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    val sub = if (planner.useGpsOrigin) {
-                                        gpsFix.point?.let {
-                                            String.format(Locale.US, "%.4f, %.4f", it.latitude, it.longitude)
-                                        } ?: "Acquiring GPS lock…"
-                                    } else {
-                                        planner.customOrigin?.displayName ?: "Choose start town"
-                                    }
-                                    Text(
-                                        text = sub,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (!gpsFix.hasFix && planner.useGpsOrigin) {
-                                    IconButton(onClick = onRequestLocationPermission) {
-                                        Icon(Icons.Filled.GpsFixed, contentDescription = "Request GPS Permission", tint = CopperAmber)
-                                    }
-                                }
-                                OutlinedButton(
-                                    onClick = { editingOrigin = !editingOrigin },
-                                    modifier = Modifier.height(48.dp).testTag("toggle_origin_editor_button")
-                                ) {
-                                    Text(if (editingOrigin) "Done" else "Change")
-                                }
-                            }
-                        }
-
-                        if (editingOrigin) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedTextField(
-                                    value = planner.originSearchQuery,
-                                    onValueChange = onOriginQueryChange,
-                                    placeholder = { Text("Search start city or address…") },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                    keyboardActions = KeyboardActions(onSearch = { onPerformOriginSearch() }),
-                                    modifier = Modifier.weight(1f).testTag("origin_search_input")
-                                )
-                                Button(
-                                    onClick = onPerformOriginSearch,
-                                    modifier = Modifier.height(52.dp).testTag("origin_search_button")
-                                ) {
-                                    Icon(Icons.Filled.Search, contentDescription = "Search Start")
-                                }
-                            }
-                            if (!planner.useGpsOrigin) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                FilterChip(
-                                    selected = false,
-                                    onClick = {
-                                        onUseGpsOrigin()
-                                        editingOrigin = false
-                                    },
-                                    label = { Text("Reset to Live GPS") },
-                                    leadingIcon = { Icon(Icons.Filled.GpsFixed, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                                )
-                            }
-                            planner.originResults.take(4).forEach { place ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            onSelectOrigin(place)
-                                            editingOrigin = false
-                                        }
-                                        .padding(vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Filled.LocationOn, contentDescription = null, tint = CopperAmber, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column {
-                                        Text(place.shortName, style = MaterialTheme.typography.titleSmall)
-                                        Text(place.displayName, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Destination Search Bar
+            // 1. Hero Destination Search Bar
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -310,12 +139,20 @@ fun NavigateScreen(
                     OutlinedTextField(
                         value = planner.searchQuery,
                         onValueChange = onSearchQueryChange,
-                        placeholder = { Text("Search destination, pass, or city…") },
+                        placeholder = { Text("Search destination…") },
                         singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
                         trailingIcon = {
                             if (planner.searchQuery.isNotEmpty()) {
                                 IconButton(onClick = { onSearchQueryChange("") }) {
                                     Icon(Icons.Filled.Close, contentDescription = "Clear Search")
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = onStartVoiceSearch,
+                                    modifier = Modifier.testTag("navigate_voice_search_button")
+                                ) {
+                                    Icon(Icons.Filled.Mic, contentDescription = "Voice Search", tint = CopperAmber)
                                 }
                             }
                         },
@@ -326,7 +163,8 @@ fun NavigateScreen(
                     Button(
                         onClick = onPerformSearch,
                         enabled = !planner.isSearching,
-                        modifier = Modifier.height(54.dp).testTag("destination_search_button")
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.height(56.dp).testTag("destination_search_button")
                     ) {
                         if (planner.isSearching) {
                             CircularProgressIndicator(
@@ -341,28 +179,188 @@ fun NavigateScreen(
                 }
             }
 
-            // Recent Destinations Quick Chips
-            if (recentDestinations.isNotEmpty() && planner.plannedRoute == null) {
-                item {
+            // 2. Compact Start-Location, Import GPX & Offline-Route Row
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        recentDestinations.forEach { dest ->
+                        FilterChip(
+                            selected = editingOrigin,
+                            onClick = { editingOrigin = !editingOrigin },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Filled.MyLocation,
+                                    contentDescription = null,
+                                    tint = if (planner.useGpsOrigin && gpsFix.hasFix) PodMint else CopperAmber,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (planner.useGpsOrigin) {
+                                        if (gpsFix.hasFix) "From: Current GPS" else "From: Waiting for GPS"
+                                    } else {
+                                        "From: ${planner.customOrigin?.shortName ?: "Custom"}"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            modifier = Modifier.testTag("toggle_origin_editor_button")
+                        )
+
+                        FilterChip(
+                            selected = false,
+                            onClick = onImportGpxClick,
+                            leadingIcon = {
+                                Icon(Icons.Filled.FileOpen, contentDescription = null, tint = CopperAmber, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text("Import GPX") },
+                            modifier = Modifier.testTag("import_gpx_button")
+                        )
+
+                        if (!gpsFix.hasFix && planner.useGpsOrigin) {
+                            TextButton(onClick = onRequestLocationPermission) {
+                                Text("Enable GPS")
+                            }
+                        }
+
+                        if (planner.hasOfflineCachedRoute) {
                             FilterChip(
-                                selected = false,
-                                onClick = { onSelectRecent(dest) },
-                                label = { Text(dest.name, maxLines = 1) },
-                                leadingIcon = { Icon(Icons.Filled.LocationOn, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                                selected = !isOnline,
+                                onClick = onLoadOfflineRoute,
+                                leadingIcon = {
+                                    Icon(Icons.Filled.DownloadDone, contentDescription = null, tint = PodMint, modifier = Modifier.size(16.dp))
+                                },
+                                label = { Text("Ride Offline") },
+                                modifier = Modifier.testTag("resume_offline_route_button")
                             )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = editingOrigin) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = planner.originSearchQuery,
+                                        onValueChange = onOriginQueryChange,
+                                        placeholder = { Text("Custom starting place…") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                        keyboardActions = KeyboardActions(onSearch = { onPerformOriginSearch() }),
+                                        modifier = Modifier.weight(1f).testTag("origin_search_input")
+                                    )
+                                    Button(
+                                        onClick = onPerformOriginSearch,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.height(52.dp).testTag("origin_search_button")
+                                    ) {
+                                        Icon(Icons.Filled.Search, contentDescription = "Search Start")
+                                    }
+                                }
+                                if (!planner.useGpsOrigin) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            onUseGpsOrigin()
+                                            editingOrigin = false
+                                        },
+                                        label = { Text("Use Live GPS") },
+                                        leadingIcon = { Icon(Icons.Filled.GpsFixed, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                    )
+                                }
+                                planner.originResults.take(4).forEach { place ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                onSelectOrigin(place)
+                                                editingOrigin = false
+                                            }
+                                            .padding(vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Filled.LocationOn, contentDescription = null, tint = CopperAmber, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Column {
+                                            Text(place.shortName, style = MaterialTheme.typography.titleSmall)
+                                            Text(
+                                                place.displayName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // Search / Route Error Message
+            // Saved Places (Home, Work, Fuel + Favorites)
+            if (planner.plannedRoute == null && planner.searchResults.isEmpty()) {
+                item {
+                    SavedPlacesShortcutRow(
+                        savedPlaces = savedPlaces,
+                        hasGpsFix = gpsFix.hasFix,
+                        onSelectSavedPlace = onSelectSavedPlace,
+                        onSaveCurrentGpsForSlot = onSaveCurrentGpsForSlot,
+                        onOpenNavigateToSetSlot = {},
+                        onSearchFuelNearby = onSearchFuelNearby,
+                        onDeleteSavedPlace = onDeleteSavedPlace
+                    )
+                }
+            }
+
+            // Recent Destinations
+            if (recentDestinations.isNotEmpty() && planner.plannedRoute == null && planner.searchResults.isEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Recent",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            recentDestinations.forEach { dest ->
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { onSelectRecent(dest) },
+                                    label = { Text(dest.name, maxLines = 1) },
+                                    leadingIcon = { Icon(Icons.Filled.LocationOn, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Error Notice
             val errMsg = planner.searchError ?: planner.routeError
             if (errMsg != null) {
                 item {
@@ -375,23 +373,23 @@ fun NavigateScreen(
                             text = errMsg,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(12.dp)
+                            modifier = Modifier.padding(14.dp)
                         )
                     }
                 }
             }
 
-            // Calculating Route Spinner
+            // Route Calculation Spinner
             if (planner.isCalculatingRoute) {
                 item {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        modifier = Modifier.fillMaxWidth().padding(20.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
                         Spacer(modifier = Modifier.width(12.dp))
-                        Text("Calculating turn-by-turn route…", style = MaterialTheme.typography.titleSmall)
+                        Text("Finding route…", style = MaterialTheme.typography.titleSmall)
                     }
                 }
             }
@@ -401,10 +399,10 @@ fun NavigateScreen(
                 items(planner.searchResults) { place ->
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(16.dp))
                             .clickable { onSelectDestination(place) }
                             .testTag("search_result_item")
                     ) {
@@ -412,7 +410,7 @@ fun NavigateScreen(
                             modifier = Modifier.padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Filled.LocationOn, contentDescription = null, tint = CopperAmber, modifier = Modifier.size(22.dp))
+                            Icon(Icons.Filled.LocationOn, contentDescription = null, tint = CopperAmber, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(place.shortName, style = MaterialTheme.typography.titleMedium)
@@ -420,7 +418,7 @@ fun NavigateScreen(
                                     text = place.displayName,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
@@ -429,16 +427,14 @@ fun NavigateScreen(
                 }
             }
 
-            // Planned Route Preview + External Navigation App Launchers (Google Maps / Mappls / Waze)
+            // Planned Route Card
             val planned = planner.plannedRoute
             if (planned != null) {
                 item {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(20.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
+                        shape = RoundedCornerShape(22.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(
@@ -456,103 +452,93 @@ fun NavigateScreen(
                                     val distStr = NavigationRepository.formatTotalDistance(planned.totalDistanceMeters, useImperialUnits)
                                     val durStr = NavigationRepository.formatDurationMinutes(planned.totalDurationSeconds)
                                     Text(
-                                        text = "$distStr · $durStr · ${planned.steps.size} turns (Saved Offline)",
-                                        style = MaterialTheme.typography.bodySmall,
+                                        text = "$distStr · $durStr",
+                                        style = MaterialTheme.typography.bodyMedium,
                                         color = PodMint
                                     )
                                 }
-                                IconButton(onClick = onClearPlannedRoute) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Clear Planned Route")
+                                Row {
+                                    IconButton(
+                                        onClick = { showSavePlaceDialog = true },
+                                        modifier = Modifier.testTag("save_destination_bookmark_button")
+                                    ) {
+                                        Icon(Icons.Filled.BookmarkAdd, contentDescription = "Save Place Shortcut", tint = CopperAmber)
+                                    }
+                                    IconButton(onClick = onClearPlannedRoute) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Clear Route")
+                                    }
                                 }
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
-
                             RouteMapCanvas(
                                 route = planned,
                                 currentGps = gpsFix.point,
-                                modifier = Modifier.fillMaxWidth().height(170.dp)
+                                modifier = Modifier.fillMaxWidth().height(160.dp)
                             )
-
-                            Spacer(modifier = Modifier.height(12.dp))
+                            Spacer(modifier = Modifier.height(14.dp))
 
                             Button(
                                 onClick = onStartRide,
-                                modifier = Modifier.fillMaxWidth().height(52.dp).testTag("start_ride_sync_button")
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth().height(54.dp).testTag("start_ride_sync_button")
                             ) {
                                 Icon(Icons.Filled.Navigation, contentDescription = null, modifier = Modifier.size(20.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Start Built-In Ride & Sync to Pod", style = MaterialTheme.typography.labelLarge)
+                                Text("Start Ride", style = MaterialTheme.typography.titleMedium)
                             }
 
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = "OR LAUNCH & MIRROR EXTERNAL MAPS (ONLINE & OFFLINE)",
-                                fontFamily = JetBrainsMonoFamily,
-                                fontSize = 10.sp,
-                                letterSpacing = 0.9.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                ExternalAppChip(
-                                    label = "Google Maps",
+                                OutlinedButton(
                                     onClick = { onLaunchExternalApp(ExternalNavSource.GOOGLE_MAPS) },
-                                    modifier = Modifier.weight(1f).testTag("launch_gmaps_button")
-                                )
-                                ExternalAppChip(
-                                    label = "Mappls",
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("launch_gmaps_button")
+                                ) { Text("Maps", fontSize = 12.sp, maxLines = 1) }
+                                OutlinedButton(
                                     onClick = { onLaunchExternalApp(ExternalNavSource.MAPPLS) },
-                                    modifier = Modifier.weight(1f).testTag("launch_mappls_button")
-                                )
-                                ExternalAppChip(
-                                    label = "Waze",
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("launch_mappls_button")
+                                ) { Text("Mappls", fontSize = 12.sp, maxLines = 1) }
+                                OutlinedButton(
                                     onClick = { onLaunchExternalApp(ExternalNavSource.WAZE) },
-                                    modifier = Modifier.weight(1f).testTag("launch_waze_button")
-                                )
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("launch_waze_button")
+                                ) { Text("Waze", fontSize = 12.sp, maxLines = 1) }
+                            }
+
+                            Spacer(modifier = Modifier.height(6.dp))
+                            TextButton(
+                                onClick = { showSteps = !showSteps },
+                                modifier = Modifier.align(Alignment.CenterHorizontally)
+                            ) {
+                                Text(if (showSteps) "Hide turns" else "View ${planned.steps.size} turns")
                             }
                         }
                     }
                 }
 
-                // Scrollable Turn-by-Turn Itinerary
-                item {
-                    Text(
-                        text = "TURN-BY-TURN ITINERARY",
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 11.sp,
-                        letterSpacing = 1.2.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                items(planned.steps) { step ->
-                    RouteStepRow(step = step, useImperialUnits = useImperialUnits)
+                if (showSteps) {
+                    items(planned.steps) { step ->
+                        RouteStepRow(step = step, useImperialUnits = useImperialUnits)
+                    }
                 }
             }
 
             item { Spacer(modifier = Modifier.height(20.dp)) }
         }
     }
-}
 
-@Composable
-private fun ExternalAppChip(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    OutlinedButton(
-        onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
-        modifier = modifier.height(48.dp)
-    ) {
-        Icon(Icons.Filled.Map, contentDescription = null, modifier = Modifier.size(15.dp))
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(text = label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val plannedForSave = planner.plannedRoute
+    if (showSavePlaceDialog && plannedForSave != null) {
+        SavePlaceSlotDialog(
+            placeName = plannedForSave.destinationName,
+            onDismiss = { showSavePlaceDialog = false },
+            onSelectSlot = onSavePlannedDestinationForSlot
+        )
     }
 }
 
@@ -560,7 +546,7 @@ private fun ExternalAppChip(
 private fun RouteStepRow(step: RouteStep, useImperialUnits: Boolean) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -586,17 +572,18 @@ private fun RouteStepRow(step: RouteStep, useImperialUnits: Boolean) {
                 Text(
                     text = step.instruction,
                     style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = step.roadName,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (step.roadName.isNotBlank()) {
+                    Text(
+                        text = step.roadName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(8.dp))
             Text(

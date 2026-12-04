@@ -237,7 +237,7 @@ class TripperBleManager(private val appContext: Context) {
                 appContext,
                 btStateReceiver,
                 filter,
-                ContextCompat.RECEIVER_EXPORTED
+                ContextCompat.RECEIVER_NOT_EXPORTED
             )
         } catch (_: Exception) {
         }
@@ -685,9 +685,7 @@ class TripperBleManager(private val appContext: Context) {
                     }
                     activeGatt = gatt
                     if (clearCacheBeforeConnect && gatt != null) {
-                        if (refreshDeviceCache(gatt)) {
-                            appendDiagnostic("Cleared stale Android GATT service cache")
-                        }
+                        appendDiagnostic("Fresh public-SDK GATT session opened for clean service discovery")
                     }
                 } catch (_: SecurityException) {
                     _state.update {
@@ -1496,16 +1494,7 @@ class TripperBleManager(private val appContext: Context) {
         return null
     }
 
-    /**
-     * Clears Android's hidden internal GATT service cache via safe reflection.
-     * Prevents stale service handles when switching from the official Royal Enfield app.
-     */
-    private fun refreshDeviceCache(gatt: BluetoothGatt): Boolean = try {
-        val method = gatt.javaClass.getMethod("refresh")
-        (method.invoke(gatt) as? Boolean) == true
-    } catch (_: Exception) {
-        false
-    }
+    // Public Android SDK only: no hidden reflection (Google Play Protect & strict API compliant)
 
     @SuppressLint("MissingPermission")
     private fun startRssiPolling(gatt: BluetoothGatt) {

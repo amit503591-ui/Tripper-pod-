@@ -201,4 +201,87 @@ class ExampleUnitTest {
         assertTrue(TripperProtocolEncoder.describeGattStatus(5).contains("PIN", ignoreCase = true))
         assertTrue(TripperProtocolEncoder.describeGattStatus(19).contains("Royal Enfield", ignoreCase = true))
     }
+
+    @Test
+    fun gpxImportAndExportRoundTripWorks() {
+        val sampleGpx = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <gpx version="1.1">
+              <trk>
+                <name>Nandi Hills Sunday Ride</name>
+                <trkseg>
+                  <trkpt lat="12.9716" lon="77.5946" />
+                  <trkpt lat="12.9816" lon="77.5946" />
+                  <trkpt lat="12.9816" lon="77.6046" />
+                </trkseg>
+              </trk>
+            </gpx>
+        """.trimIndent()
+
+        val parsed = com.example.data.routing.GpxCodec.parseGpxToRoute(sampleGpx).getOrThrow()
+        assertEquals("Nandi Hills Sunday Ride", parsed.destinationName)
+        assertTrue(parsed.isOfflineCached)
+        assertEquals(3, parsed.polyline.size)
+        assertTrue(parsed.steps.size >= 3) // Depart, Right Turn, Arrive
+        assertEquals(ManeuverType.RIGHT, parsed.steps[1].maneuver)
+        assertTrue(parsed.totalDistanceMeters > 2000.0)
+
+        val record = com.example.domain.model.TripHistoryRecord(
+            id = "trip-1",
+            title = "Morning Run & Coffee",
+            originName = "Home",
+            destinationName = "Hills",
+            startedAtMs = 1_700_000_000_000L,
+            endedAtMs = 1_700_003_600_000L,
+            durationSeconds = 3600L,
+            distanceMeters = 45_000.0,
+            avgSpeedKph = 45f,
+            maxSpeedKph = 78f,
+            trackPoints = parsed.polyline
+        )
+        val exported = com.example.data.routing.GpxCodec.exportTripToGpx(record)
+        assertTrue(exported.contains("<name>Morning Run &amp; Coffee</name>"))
+        assertTrue(exported.contains("lat=\"12.971600\""))
+        val reParsed = com.example.data.routing.GpxCodec.parseGpxToRoute(exported).getOrThrow()
+        assertEquals("Morning Run & Coffee", reParsed.destinationName)
+        assertEquals(3, reParsed.polyline.size)
+    }
+
+    @Test
+    fun maintenanceTaskCalculationsAndVoicePhrasesWork() {
+        val chain = com.example.domain.model.MaintenanceTask(
+            id = "chain",
+            name = "Chain Clean & Lube",
+            intervalKm = 500,
+            lastServicedOdometerKm = 1000.0
+        )
+        assertEquals(200.0, chain.distanceSinceServiceKm(1200.0), 0.01)
+        assertEquals(300.0, chain.remainingKm(1200.0), 0.01)
+        assertFalse(chain.isDueSoon(1200.0))
+        assertFalse(chain.isOverdue(1200.0))
+
+        assertTrue(chain.isDueSoon(1450.0))
+        assertFalse(chain.isOverdue(1450.0))
+
+        assertTrue(chain.isOverdue(1520.0))
+        assertEquals(1.0f, chain.progressFraction(1520.0), 0.001f)
+
+        val phrase = com.example.data.audio.VoicePromptEngine.formatTurnPhrase(
+            maneuver = ManeuverType.RIGHT,
+            distanceMeters = 300.0,
+            roadName = "MG Road",
+            useImperialUnits = false,
+            bucket = "300"
+        )
+        assertEquals("In 300 meters, turn right onto MG Road.", phrase)
+
+        val arrivePhrase = com.example.data.audio.VoicePromptEngine.formatTurnPhrase(
+            maneuver = ManeuverType.ARRIVE,
+            distanceMeters = 0.0,
+            roadName = "Home",
+            useImperialUnits = false,
+            bucket = "arrive"
+        )
+        assertEquals("You have arrived at Home.", arrivePhrase)
+    }
 }

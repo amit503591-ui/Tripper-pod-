@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Schedule
@@ -53,7 +54,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.routing.NavigationRepository
 import com.example.domain.model.ActiveTripRecorderState
+import com.example.domain.model.MaintenanceTask
 import com.example.domain.model.TripHistoryRecord
+import com.example.ui.components.BikeMaintenanceCard
 import com.example.ui.theme.BarlowCondensedFamily
 import com.example.ui.theme.CopperAmber
 import com.example.ui.theme.GaugeIvory
@@ -70,12 +73,19 @@ import kotlin.math.roundToInt
 fun TripHistoryScreen(
     tripHistory: List<TripHistoryRecord>,
     activeRecorder: ActiveTripRecorderState,
+    maintenanceTasks: List<MaintenanceTask>,
+    bikeBaseOdometerKm: Double,
     useImperialUnits: Boolean,
     hasLocationPermission: Boolean,
     onStartFreeRide: () -> Unit,
     onStopAndSaveTrip: () -> Unit,
+    onExportTripGpx: (TripHistoryRecord) -> Unit,
     onDeleteTrip: (String) -> Unit,
     onClearAllTrips: () -> Unit,
+    onMarkMaintenanceDone: (String) -> Unit,
+    onAddMaintenanceTask: (String, Int, String) -> Unit,
+    onDeleteMaintenanceTask: (String) -> Unit,
+    onUpdateBaseOdometerKm: (Double) -> Unit,
     onRequestLocationPermission: () -> Unit
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
@@ -83,6 +93,9 @@ fun TripHistoryScreen(
     val totalDistanceMeters = remember(tripHistory) { tripHistory.sumOf { it.distanceMeters } }
     val totalDurationSeconds = remember(tripHistory) { tripHistory.sumOf { it.durationSeconds } }
     val peakSpeedKph = remember(tripHistory) { tripHistory.maxOfOrNull { it.maxSpeedKph } ?: 0f }
+    val currentOdometerKm = remember(bikeBaseOdometerKm, totalDistanceMeters) {
+        bikeBaseOdometerKm + (totalDistanceMeters / 1000.0)
+    }
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -95,30 +108,23 @@ fun TripHistoryScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header
+            // Clean Minimal Header
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text(
-                            text = "Trip History & Ride Log",
-                            style = MaterialTheme.typography.headlineMedium
-                        )
-                        Text(
-                            text = "Automatic GPS distance, duration & speed logbook",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = "Trips",
+                        style = MaterialTheme.typography.headlineMedium
+                    )
                     if (tripHistory.isNotEmpty()) {
                         TextButton(
                             onClick = { showClearConfirm = true },
                             modifier = Modifier.testTag("clear_trip_history_button")
                         ) {
-                            Text("Clear All", color = SignalCrimson)
+                            Text("Clear", color = SignalCrimson)
                         }
                     }
                 }
@@ -132,6 +138,20 @@ fun TripHistoryScreen(
                     totalDurationSeconds = totalDurationSeconds,
                     peakSpeedKph = peakSpeedKph,
                     useImperialUnits = useImperialUnits
+                )
+            }
+
+            // Collapsible Bike Maintenance & Service Reminders
+            item {
+                BikeMaintenanceCard(
+                    tasks = maintenanceTasks,
+                    currentOdometerKm = currentOdometerKm,
+                    bikeBaseOdometerKm = bikeBaseOdometerKm,
+                    useImperialUnits = useImperialUnits,
+                    onMarkDone = onMarkMaintenanceDone,
+                    onAddTask = onAddMaintenanceTask,
+                    onDeleteTask = onDeleteMaintenanceTask,
+                    onUpdateBaseOdometerKm = onUpdateBaseOdometerKm
                 )
             }
 
@@ -168,6 +188,7 @@ fun TripHistoryScreen(
                     TripHistoryCard(
                         trip = trip,
                         useImperialUnits = useImperialUnits,
+                        onExportGpx = { onExportTripGpx(trip) },
                         onDelete = { onDeleteTrip(trip.id) }
                     )
                 }
@@ -390,6 +411,7 @@ private fun ActiveTripRecorderCard(
 private fun TripHistoryCard(
     trip: TripHistoryRecord,
     useImperialUnits: Boolean,
+    onExportGpx: () -> Unit,
     onDelete: () -> Unit
 ) {
     val dateFmt = remember { SimpleDateFormat("EEE, dd MMM · HH:mm", Locale.getDefault()) }
@@ -441,15 +463,27 @@ private fun TripHistoryCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier.size(48.dp).testTag("delete_trip_${trip.id}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.DeleteOutline,
-                        contentDescription = "Delete trip",
-                        tint = SteelDim
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onExportGpx,
+                        modifier = Modifier.size(48.dp).testTag("export_gpx_${trip.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.IosShare,
+                            contentDescription = "Export GPX Route",
+                            tint = PodMint
+                        )
+                    }
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(48.dp).testTag("delete_trip_${trip.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteOutline,
+                            contentDescription = "Delete trip",
+                            tint = SteelDim
+                        )
+                    }
                 }
             }
 

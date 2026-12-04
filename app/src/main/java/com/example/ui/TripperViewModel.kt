@@ -15,10 +15,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.data.audio.VoicePromptEngine
 import com.example.data.ble.TripperBleManager
 import com.example.data.bridge.TripperBridgeBus
 import com.example.data.location.LocationTracker
 import com.example.data.prefs.PreferencesRepository
+import com.example.data.routing.GpxCodec
 import com.example.data.routing.NavigationRepository
 import com.example.data.routing.SpeedLimitRepository
 import com.example.data.sensors.CompassSensorManager
@@ -38,6 +40,7 @@ import com.example.domain.model.ExternalNavUpdate
 import com.example.domain.model.GeoPoint
 import com.example.domain.model.GpsFix
 import com.example.domain.model.IncomingCallHud
+import com.example.domain.model.MaintenanceTask
 import com.example.domain.model.ManeuverType
 import com.example.domain.model.NightDisplayMode
 import com.example.domain.model.NowPlayingHud
@@ -46,10 +49,14 @@ import com.example.domain.model.PodDialTheme
 import com.example.domain.model.PodDisplayState
 import com.example.domain.model.PodMode
 import com.example.domain.model.SavedDestination
+import com.example.domain.model.SavedPlace
+import com.example.domain.model.SavedPlaceSlot
 import com.example.domain.model.SpeedLimitInfo
 import com.example.domain.model.TripHistoryRecord
 import com.example.domain.model.TripperPreferences
 import com.example.service.TripperSyncService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -97,6 +104,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private val speedLimitRepo = SpeedLimitRepository()
     private val prefsRepo = PreferencesRepository(appContext)
     private val updateRepo = GitHubUpdateRepository()
+    private val voiceEngine = VoicePromptEngine(appContext)
 
     val bleState: StateFlow<BleConnectionState> = bleManager.state
     val gpsFix: StateFlow<GpsFix> = locationTracker.gpsFix
@@ -157,6 +165,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     private val _uiNotice = MutableStateFlow<String?>(null)
     val uiNotice: StateFlow<String?> = _uiNotice.asStateFlow()
+
+    private val _isGloveModeActive = MutableStateFlow(false)
+    val isGloveModeActive: StateFlow<Boolean> = _isGloveModeActive.asStateFlow()
 
     private var selectedIdleMode: PodMode = PodMode.CLOCK
     private var currentStepIndex: Int = 0
@@ -244,6 +255,30 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                         PodMode.NAVIGATION -> pushNavigationFrameThrottled(force = true)
                         PodMode.COMPASS -> pushCompassFrameThrottled(force = true)
                         PodMode.CLOCK -> if (prefs.syncClockWhenIdle) syncClockNow(silent = true)
+                    }
+                    // Auto-record trip when Tripper Pod powers on & connects with ignition
+                    if (prefs.autoRecordTripOnPodConnect && !_activeTripRecorder.value.isRecording) {
+                        val stamp = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date())
+                        beginTripRecording(
+                            title = "Pod Ride · $stamp",
+                            originName = "Current GPS",
+                            destinationName = "Ignition Ride",
+                            sourceLabel = "Pod Auto",
+                            isManualFreeRide = false,
+                            isPodAutoTrip = true
+                        )
+                        if (locationTracker.hasLocationPermission()) {
+                            locationTracker.startTracking(highFrequency = true)
+                        }
+                        postNotice("Tripper Pod connected — auto-recording ride")
+                    }
+                } else if (!state.isConnected && wasConnected) {
+                    val rec = _activeTripRecorder.value
+                    if (rec.isRecording && rec.isPodAutoTrip && _activeRoute.value == null) {
+                        finishAndPersistActiveTrip(fallbackDistanceMeters = 0.0, notifyUser = true)
+                        if (locationTracker.hasLocationPermission()) {
+                            locationTracker.startTracking(highFrequency = false)
+                        }
                     }
                 }
                 wasConnected = state.isConnected
@@ -347,6 +382,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                     limitText = limitDisplay,
                     roadName = roadLabel
                 )
+                voiceEngine.announceSpeedWarning(limitDisplay, prefs.voicePromptsEnabled)
             }
         } else if (wasExceedingSpeedLimit) {
             wasExceedingSpeedLimit = false
@@ -380,10 +416,19 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         val currentKph = (fix.speedMps * 3.6f).coerceIn(0f, 300f)
         _activeTripRecorder.update { rec ->
             if (!rec.isRecording) rec
-            else rec.copy(
-                distanceMeters = rec.distanceMeters + addedMeters,
-                maxSpeedKph = max(rec.maxSpeedKph, currentKph)
-            )
+            else {
+                val updatedTrack = if (rec.trackPoints.isEmpty() || addedMeters >= 12.0) {
+                    val combined = rec.trackPoints + point
+                    if (combined.size > 400) GpxCodec.downsample(combined, 250) else combined
+                } else {
+                    rec.trackPoints
+                }
+                rec.copy(
+                    distanceMeters = rec.distanceMeters + addedMeters,
+                    maxSpeedKph = max(rec.maxSpeedKph, currentKph),
+                    trackPoints = updatedTrack
+                )
+            }
         }
     }
 
@@ -446,6 +491,14 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                     pushNavigationFrameThrottled(force = true)
+                    voiceEngine.announceTurnIfNeeded(
+                        stepKey = "ext_${ext.source.name}_${ext.roadName}",
+                        maneuver = ext.maneuver,
+                        distanceMeters = ext.distanceMeters,
+                        roadName = ext.roadName,
+                        useImperialUnits = preferences.value.useImperialUnits,
+                        enabled = preferences.value.voicePromptsEnabled
+                    )
                     val podTag = if (bleState.value.isConnected) "Pod Synced" else "Mirror Ready"
                     TripperSyncService.startOrUpdate(
                         appContext,
@@ -1051,6 +1104,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
         _activeRoute.value = route
         currentStepIndex = if (route.steps.size > 1 && route.steps[0].distanceMeters < 15.0) 1 else 0
+        voiceEngine.resetDeduplication()
         beginTripRecording(
             title = "${route.originName} → ${route.destinationName}",
             originName = route.originName,
@@ -1079,6 +1133,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
         _activeRoute.value = null
         currentStepIndex = 0
+        _isGloveModeActive.value = false
+        voiceEngine.stopSpeaking()
+        voiceEngine.resetDeduplication()
         TripperSyncService.stop(appContext)
         TripperSyncService.clearSpeedLimitAlertNotification(appContext)
         if (locationTracker.hasLocationPermission()) {
@@ -1142,14 +1199,17 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         originName: String,
         destinationName: String,
         sourceLabel: String,
-        isManualFreeRide: Boolean
+        isManualFreeRide: Boolean,
+        isPodAutoTrip: Boolean = false
     ) {
         val now = System.currentTimeMillis()
-        lastRecordedTripPoint = gpsFix.value.point
+        val startPt = gpsFix.value.point
+        lastRecordedTripPoint = startPt
         lastRecordedTripFixTimeMs = now
         _activeTripRecorder.value = ActiveTripRecorderState(
             isRecording = true,
             isManualFreeRide = isManualFreeRide,
+            isPodAutoTrip = isPodAutoTrip,
             title = title,
             originName = originName,
             destinationName = destinationName,
@@ -1158,7 +1218,8 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             elapsedSeconds = 0L,
             distanceMeters = 0.0,
             maxSpeedKph = (gpsFix.value.speedMps * 3.6f).coerceIn(0f, 300f),
-            overspeedAlerts = 0
+            overspeedAlerts = 0,
+            trackPoints = listOfNotNull(startPt)
         )
     }
 
@@ -1192,7 +1253,8 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 avgSpeedKph = avgKph,
                 maxSpeedKph = max(rec.maxSpeedKph, avgKph),
                 overspeedAlerts = rec.overspeedAlerts,
-                sourceLabel = rec.sourceLabel
+                sourceLabel = rec.sourceLabel,
+                trackPoints = rec.trackPoints
             )
             viewModelScope.launch {
                 prefsRepo.addTripHistoryRecord(record)
@@ -1411,6 +1473,14 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             subtitle = "$displayRoad · $podTag"
         )
         pushNavigationFrameThrottled(force = forceBlePush)
+        voiceEngine.announceTurnIfNeeded(
+            stepKey = "${route.destinationName}_$safeIdx",
+            maneuver = displayManeuver,
+            distanceMeters = distToNext,
+            roadName = displayRoad,
+            useImperialUnits = preferences.value.useImperialUnits,
+            enabled = preferences.value.voicePromptsEnabled
+        )
     }
 
     private fun pushNavigationFrameThrottled(force: Boolean) {
@@ -1591,6 +1661,213 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // --- New Rider Features: Saved Places, Voice Search, Glove Mode, GPX & Maintenance ---
+
+    fun setAutoRecordTripOnPodConnect(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setAutoRecordTripOnPodConnect(enabled) }
+    }
+
+    fun setVoicePromptsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setVoicePromptsEnabled(enabled)
+            if (!enabled) voiceEngine.stopSpeaking()
+        }
+    }
+
+    fun setGloveMode(enabled: Boolean) {
+        _isGloveModeActive.value = enabled
+    }
+
+    fun onVoiceSearchResult(spokenText: String) {
+        val cleaned = spokenText.trim()
+        if (cleaned.isBlank()) return
+        _planner.update { it.copy(searchQuery = cleaned, searchError = null) }
+        performDestinationSearch()
+    }
+
+    fun selectSavedPlace(place: SavedPlace) {
+        calculateRouteTo(
+            PlaceResult(
+                shortName = place.label,
+                displayName = place.subtitle.ifBlank { place.label },
+                category = place.slot.displayName,
+                point = GeoPoint(place.latitude, place.longitude)
+            )
+        )
+    }
+
+    fun saveCurrentGpsAsPlace(slot: SavedPlaceSlot, customLabel: String? = null) {
+        val pt = gpsFix.value.point
+        if (pt == null) {
+            postNotice("Waiting for GPS lock to save current location")
+            return
+        }
+        val label = customLabel?.trim()?.takeIf { it.isNotBlank() } ?: slot.displayName
+        val place = SavedPlace(
+            id = if (slot == SavedPlaceSlot.FAVORITE) UUID.randomUUID().toString() else "slot_${slot.name.lowercase()}",
+            label = label,
+            slot = slot,
+            subtitle = String.format(Locale.US, "%.4f, %.4f", pt.latitude, pt.longitude),
+            latitude = pt.latitude,
+            longitude = pt.longitude
+        )
+        viewModelScope.launch {
+            prefsRepo.upsertSavedPlace(place)
+            postNotice("Saved \"$label\" for one-tap rides")
+        }
+    }
+
+    fun savePlaceResultAsSavedPlace(placeResult: PlaceResult, slot: SavedPlaceSlot, customLabel: String? = null) {
+        val label = customLabel?.trim()?.takeIf { it.isNotBlank() }
+            ?: if (slot == SavedPlaceSlot.FAVORITE) placeResult.shortName else slot.displayName
+        val saved = SavedPlace(
+            id = if (slot == SavedPlaceSlot.FAVORITE) UUID.randomUUID().toString() else "slot_${slot.name.lowercase()}",
+            label = label,
+            slot = slot,
+            subtitle = placeResult.displayName.ifBlank { placeResult.shortName },
+            latitude = placeResult.point.latitude,
+            longitude = placeResult.point.longitude
+        )
+        viewModelScope.launch {
+            prefsRepo.upsertSavedPlace(saved)
+            postNotice("Saved \"$label\" to quick shortcuts")
+        }
+    }
+
+    fun savePlannedDestinationAsPlace(slot: SavedPlaceSlot, customLabel: String? = null) {
+        val route = _planner.value.plannedRoute
+        val selected = _planner.value.selectedDestination
+        val point = route?.destinationPoint ?: selected?.point ?: return
+        val name = route?.destinationName ?: selected?.shortName ?: slot.displayName
+        val sub = selected?.displayName ?: name
+        savePlaceResultAsSavedPlace(
+            PlaceResult(shortName = name, displayName = sub, category = slot.displayName, point = point),
+            slot = slot,
+            customLabel = customLabel
+        )
+    }
+
+    fun deleteSavedPlace(id: String) {
+        viewModelScope.launch {
+            prefsRepo.deleteSavedPlace(id)
+            postNotice("Saved place removed")
+        }
+    }
+
+    fun searchFuelNearby() {
+        _planner.update { it.copy(searchQuery = "petrol pump fuel station", searchError = null) }
+        performDestinationSearch()
+    }
+
+    fun importGpxFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val xml = appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                        val bytes = stream.readBytes()
+                        if (bytes.size > 4 * 1024 * 1024) {
+                            throw IllegalArgumentException("GPX file is larger than 4 MB")
+                        }
+                        bytes.decodeToString()
+                    } ?: throw IllegalArgumentException("Unable to read selected GPX file")
+                    val fallbackName = uri.lastPathSegment?.substringAfterLast('/') ?: "GPX Tour"
+                    GpxCodec.parseGpxToRoute(xml, fallbackName).getOrThrow()
+                }
+            }
+            result.onSuccess { route ->
+                prefsRepo.saveOfflineRoute(route)
+                _planner.update {
+                    it.copy(
+                        plannedRoute = route,
+                        selectedDestination = PlaceResult(
+                            shortName = route.destinationName,
+                            displayName = "Imported GPX (${route.steps.size} turns)",
+                            category = "GPX",
+                            point = route.destinationPoint
+                        ),
+                        searchResults = emptyList(),
+                        routeError = null,
+                        hasOfflineCachedRoute = true,
+                        offlineCachedRouteTitle = route.destinationName
+                    )
+                }
+                postNotice("GPX loaded: ${route.destinationName} (${route.steps.size} turns)")
+            }.onFailure { err ->
+                postNotice(err.message ?: "Could not import GPX file")
+            }
+        }
+    }
+
+    fun exportTripToUri(trip: TripHistoryRecord, uri: Uri) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val gpxXml = GpxCodec.exportTripToGpx(trip)
+                    appContext.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(gpxXml.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: throw IllegalStateException("Unable to write GPX file")
+                }
+            }
+            res.onSuccess {
+                postNotice("Exported GPX: ${trip.title}")
+            }.onFailure { err ->
+                postNotice("GPX export failed: ${err.localizedMessage ?: "Permission denied"}")
+            }
+        }
+    }
+
+    fun currentBikeOdometerKm(): Double {
+        val loggedKm = tripHistory.value.sumOf { it.distanceMeters } / 1000.0
+        return preferences.value.bikeBaseOdometerKm + loggedKm
+    }
+
+    fun setBikeBaseOdometerKm(odometerKm: Double) {
+        viewModelScope.launch {
+            prefsRepo.setBikeBaseOdometerKm(odometerKm)
+            postNotice("Bike odometer updated")
+        }
+    }
+
+    fun markMaintenanceDone(taskId: String) {
+        val odoNow = currentBikeOdometerKm()
+        val updated = preferences.value.maintenanceTasks.map { task ->
+            if (task.id == taskId) task.copy(lastServicedOdometerKm = odoNow) else task
+        }
+        viewModelScope.launch {
+            prefsRepo.saveMaintenanceTasks(updated)
+            postNotice("Service logged at ${odoNow.roundToInt()} km")
+        }
+    }
+
+    fun addMaintenanceTask(name: String, intervalKm: Int, notes: String = "") {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) return
+        val odoNow = currentBikeOdometerKm()
+        val task = MaintenanceTask(
+            id = UUID.randomUUID().toString(),
+            name = cleanName,
+            intervalKm = intervalKm.coerceIn(100, 50_000),
+            lastServicedOdometerKm = odoNow,
+            notes = notes.trim()
+        )
+        viewModelScope.launch {
+            prefsRepo.saveMaintenanceTasks(preferences.value.maintenanceTasks + task)
+            postNotice("Reminder added: $cleanName")
+        }
+    }
+
+    fun deleteMaintenanceTask(taskId: String) {
+        viewModelScope.launch {
+            prefsRepo.saveMaintenanceTasks(preferences.value.maintenanceTasks.filterNot { it.id == taskId })
+            postNotice("Service reminder removed")
+        }
+    }
+
+    fun postInfoMessage(msg: String) {
+        postNotice(msg)
+    }
+
     fun consumeNotice() {
         _uiNotice.value = null
     }
@@ -1601,6 +1878,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        voiceEngine.release()
         compassManager.stop()
         locationTracker.stopTracking()
         bleManager.release()
