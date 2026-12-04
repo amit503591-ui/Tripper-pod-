@@ -744,6 +744,29 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         bleManager.connectToDevice(address, name, autoConnectOnIgnition = false)
     }
 
+    fun pairAndConnectPod(address: String, name: String) {
+        bleManager.pairAndConnect(address, name)
+    }
+
+    fun selectDiscoveredGattCharacteristic(serviceUuid: String, characteristicUuid: String) {
+        if (bleManager.selectDiscoveredCharacteristic(serviceUuid, characteristicUuid)) {
+            viewModelScope.launch {
+                prefsRepo.setCustomUuids(serviceUuid, characteristicUuid)
+            }
+            postNotice("Saved & locked TX characteristic (${characteristicUuid.take(8)}…)")
+        }
+    }
+
+    fun openBluetoothSettings() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(intent)
+        }.onFailure {
+            openAppDetailsSettings()
+        }
+    }
+
     fun reconnectSavedPod() {
         val prefs = preferences.value
         if (prefs.savedPodAddress.isNotBlank()) {

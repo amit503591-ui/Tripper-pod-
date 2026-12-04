@@ -23,14 +23,48 @@ object TripperProtocolEncoder {
     val RE_TRIPPER_SERVICE_UUID: UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
     val RE_TRIPPER_TX_CHAR_UUID: UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
 
+    val ALT_SERIAL_SERVICE_UUID: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
+    val ALT_SERIAL_TX_CHAR_UUID: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
+
+    val ISSC_UART_SERVICE_UUID: UUID = UUID.fromString("49535343-fe7d-4ae5-8fa9-9fafd205e455")
+    val ISSC_UART_TX_CHAR_UUID: UUID = UUID.fromString("49535343-8841-43f4-a8d4-ecbe34729bb3")
+
     val NORDIC_UART_SERVICE_UUID: UUID = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
     val NORDIC_UART_RX_CHAR_UUID: UUID = UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e")
     val NORDIC_UART_TX_NOTIFY_UUID: UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
+
+    // Standard Bluetooth SIG infrastructure services (skipped when auto-selecting vendor TX)
+    val GENERIC_ACCESS_SERVICE_UUID: UUID = UUID.fromString("00001800-0000-1000-8000-00805f9b34fb")
+    val GENERIC_ATTRIBUTE_SERVICE_UUID: UUID = UUID.fromString("00001801-0000-1000-8000-00805f9b34fb")
+    val DEVICE_INFO_SERVICE_UUID: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
 
     // Standard Bluetooth SIG Battery Service (BAS) & Client Characteristic Configuration Descriptor
     val BATTERY_SERVICE_UUID: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
     val BATTERY_LEVEL_CHAR_UUID: UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+    private val STANDARD_INFRASTRUCTURE_SERVICES: Set<UUID> = setOf(
+        GENERIC_ACCESS_SERVICE_UUID,
+        GENERIC_ATTRIBUTE_SERVICE_UUID,
+        DEVICE_INFO_SERVICE_UUID,
+        BATTERY_SERVICE_UUID
+    )
+
+    fun isStandardBluetoothSigInfrastructureService(uuid: UUID): Boolean =
+        uuid in STANDARD_INFRASTRUCTURE_SERVICES
+
+    fun describeGattStatus(status: Int): String = when (status) {
+        0 -> "Success"
+        5 -> "Authentication / 6-digit PIN pairing required (GATT 5)"
+        8 -> "Connection timeout — ensure bike ignition is ON and close official Royal Enfield app (GATT 8)"
+        15 -> "Encrypted bond required — tap Pair to enter Pod PIN (GATT 15)"
+        19 -> "Pod terminated link — force-close official Royal Enfield app or unpair stale bond (GATT 19)"
+        22 -> "Phone terminated link — retry or toggle Bluetooth (GATT 22)"
+        62 -> "Failed to establish BLE link — move closer to Pod and retry (GATT 62)"
+        133 -> "Android BLE stack busy or stale pairing (GATT 133) — unpair old Pod in Bluetooth Settings or close RE app"
+        257 -> "Generic GATT failure (GATT 257) — toggle Bluetooth and retry"
+        else -> "BLE GATT error code $status"
+    }
 
     private const val HEADER_MAGIC_0: Int = 0x52 // 'R'
     private const val HEADER_MAGIC_1: Int = 0x45 // 'E'

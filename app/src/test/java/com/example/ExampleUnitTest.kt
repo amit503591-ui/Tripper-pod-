@@ -165,4 +165,40 @@ class ExampleUnitTest {
         assertTrue(ready.isReadyForBleScan)
         assertEquals(0, ready.missingCoreCount)
     }
+
+    @Test
+    fun bleTripperMatchingAndGattDiagnosticsWork() {
+        assertTrue(com.example.data.ble.TripperBleManager.isLikelyTripperName("RE_DISP"))
+        assertTrue(com.example.data.ble.TripperBleManager.isLikelyTripperName("Royal Enfield Tripper"))
+        assertTrue(com.example.data.ble.TripperBleManager.isLikelyTripperName("Meteor 350 Pod"))
+        assertTrue(com.example.data.ble.TripperBleManager.isLikelyTripperName("Hunter 350"))
+        assertFalse(com.example.data.ble.TripperBleManager.isLikelyTripperName("JBL Flip 6"))
+        assertFalse(com.example.data.ble.TripperBleManager.isLikelyTripperName(""))
+
+        assertTrue(
+            TripperProtocolEncoder.isStandardBluetoothSigInfrastructureService(
+                TripperProtocolEncoder.GENERIC_ACCESS_SERVICE_UUID
+            )
+        )
+        assertTrue(
+            TripperProtocolEncoder.isStandardBluetoothSigInfrastructureService(
+                TripperProtocolEncoder.GENERIC_ATTRIBUTE_SERVICE_UUID
+            )
+        )
+        assertFalse(
+            TripperProtocolEncoder.isStandardBluetoothSigInfrastructureService(
+                TripperProtocolEncoder.RE_TRIPPER_SERVICE_UUID
+            )
+        )
+        assertFalse(
+            TripperProtocolEncoder.isStandardBluetoothSigInfrastructureService(
+                TripperProtocolEncoder.NORDIC_UART_SERVICE_UUID
+            )
+        )
+
+        assertTrue(TripperProtocolEncoder.describeGattStatus(133).contains("133"))
+        assertTrue(TripperProtocolEncoder.describeGattStatus(8).contains("timeout", ignoreCase = true))
+        assertTrue(TripperProtocolEncoder.describeGattStatus(5).contains("PIN", ignoreCase = true))
+        assertTrue(TripperProtocolEncoder.describeGattStatus(19).contains("Royal Enfield", ignoreCase = true))
+    }
 }

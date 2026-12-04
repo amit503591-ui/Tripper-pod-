@@ -8,6 +8,7 @@ enum class BleConnectionStatus {
     SCANNING,
     WAITING_FOR_BIKE,
     CONNECTING,
+    BONDING,
     DISCOVERING_SERVICES,
     CONNECTED,
     ERROR
@@ -19,7 +20,27 @@ data class ScannedPodDevice(
     val rssi: Int,
     val isLikelyTripper: Boolean,
     val advertisedServiceUuids: List<String> = emptyList(),
+    val isBonded: Boolean = false,
+    val isSystemConnected: Boolean = false,
     val lastSeenMs: Long = System.currentTimeMillis()
+)
+
+data class DiscoveredGattCharacteristic(
+    val serviceUuid: String,
+    val characteristicUuid: String,
+    val canWrite: Boolean,
+    val canWriteNoResponse: Boolean,
+    val canNotify: Boolean,
+    val canRead: Boolean,
+    val isStandardSigService: Boolean
+) {
+    val isWritable: Boolean get() = canWrite || canWriteNoResponse
+}
+
+data class BleDiagnosticEvent(
+    val timestampMs: Long = System.currentTimeMillis(),
+    val message: String,
+    val isError: Boolean = false
 )
 
 data class BlePacketLog(
@@ -49,11 +70,21 @@ data class BleConnectionState(
     val lastSyncTimestampMs: Long = 0L,
     val statusMessage: String = "No Tripper Pod connected",
     val isAutoReconnectArmed: Boolean = false,
+    val connectionAttempt: Int = 0,
+    val lastGattErrorCode: Int? = null,
+    val bondStateLabel: String = "Not Paired",
+    val bondedDevices: List<ScannedPodDevice> = emptyList(),
     val discoveredDevices: List<ScannedPodDevice> = emptyList(),
+    val discoveredCharacteristics: List<DiscoveredGattCharacteristic> = emptyList(),
+    val diagnosticLogs: List<BleDiagnosticEvent> = emptyList(),
     val packetHistory: List<BlePacketLog> = emptyList()
 ) {
     val isConnected: Boolean get() = status == BleConnectionStatus.CONNECTED
     val isScanning: Boolean get() = status == BleConnectionStatus.SCANNING
+    val isConnectingOrSyncing: Boolean
+        get() = status == BleConnectionStatus.CONNECTING ||
+            status == BleConnectionStatus.BONDING ||
+            status == BleConnectionStatus.DISCOVERING_SERVICES
     val isWaitingForBike: Boolean get() = status == BleConnectionStatus.WAITING_FOR_BIKE
     val isLowBattery: Boolean get() = podBatteryPercent != null && podBatteryPercent <= 20
 }

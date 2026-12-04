@@ -534,6 +534,15 @@ fun TripperSyncApp(
                                             showPermissionSheet = true
                                         }
                                     },
+                                    onPairAndConnectDevice = { address, name ->
+                                        if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
+                                            viewModel.pairAndConnectPod(address, name)
+                                        } else {
+                                            showPermissionSheet = true
+                                        }
+                                    },
+                                    onOpenBluetoothSettings = viewModel::openBluetoothSettings,
+                                    onSelectGattCharacteristic = viewModel::selectDiscoveredGattCharacteristic,
                                     onReconnectSavedPod = {
                                         if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
                                             viewModel.reconnectSavedPod()

@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.model.AppUpdateState
 import com.example.domain.model.BleConnectionState
+import com.example.domain.model.BleConnectionStatus
 import com.example.domain.model.ClockTheme
 import com.example.domain.model.DevicePermissionState
 import com.example.domain.model.EtaDisplayMode
@@ -71,6 +72,7 @@ import com.example.domain.model.PodDialTheme
 import com.example.domain.model.ScannedPodDevice
 import com.example.domain.model.TripperPreferences
 import com.example.ui.components.AppUpdateSection
+import com.example.ui.components.BleDiagnosticsSection
 import com.example.ui.components.PermissionChecklistCard
 import com.example.ui.theme.CopperAmber
 import com.example.ui.theme.GaugeIvory
@@ -101,6 +103,9 @@ fun PodBleScreen(
     onStartScan: () -> Unit,
     onStopScan: () -> Unit,
     onConnectDevice: (String, String) -> Unit,
+    onPairAndConnectDevice: (String, String) -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
+    onSelectGattCharacteristic: (String, String) -> Unit,
     onReconnectSavedPod: () -> Unit,
     onArmAutoReconnect: () -> Unit,
     onDisconnect: () -> Unit,
@@ -212,11 +217,35 @@ fun PodBleScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            if (bleState.isScanning) {
+                            if (bleState.isScanning || bleState.isConnectingOrSyncing) {
                                 CircularProgressIndicator(
                                     strokeWidth = 2.5.dp,
                                     color = CopperAmber,
                                     modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+
+                        if (bleState.status == BleConnectionStatus.ERROR || bleState.status == BleConnectionStatus.BONDING) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                color = if (bleState.status == BleConnectionStatus.ERROR) {
+                                    SignalCrimson.copy(alpha = 0.14f)
+                                } else {
+                                    CopperAmber.copy(alpha = 0.16f)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (bleState.status == BleConnectionStatus.BONDING) {
+                                        "Check your Tripper Pod display for a 6-digit pairing PIN and confirm Android's Bluetooth pairing prompt."
+                                    } else {
+                                        bleState.statusMessage
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (bleState.status == BleConnectionStatus.ERROR) SignalCrimson else CopperAmber,
+                                    modifier = Modifier.padding(10.dp)
                                 )
                             }
                         }
@@ -258,15 +287,60 @@ fun PodBleScreen(
                 }
             }
 
+            // Already-Paired / Bonded Bluetooth Devices (essential when RE_DISP is already paired or stopped advertising)
+            val relevantBonded = bleState.bondedDevices.filter {
+                preferences.showAllBleDevices || it.isLikelyTripper || it.isSystemConnected
+            }
+            if (relevantBonded.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "ALREADY PAIRED IN ANDROID BLUETOOTH (${relevantBonded.size})",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.1.sp,
+                        color = PodMint,
+                        modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                    )
+                }
+                items(relevantBonded, key = { "bonded_${it.address}" }) { device ->
+                    ScannedDeviceRow(
+                        device = device,
+                        isCurrentlyConnected = bleState.isConnected && bleState.connectedDeviceAddress == device.address,
+                        onConnect = { onConnectDevice(device.address, device.name) },
+                        onPairAndConnect = { onPairAndConnectDevice(device.address, device.name) }
+                    )
+                }
+            }
+
             // Discovered BLE Peripherals List
             if (bleState.discoveredDevices.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "NEARBY BLE PODS FOUND (${bleState.discoveredDevices.size})",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.1.sp,
+                        color = CopperAmber,
+                        modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                    )
+                }
                 items(bleState.discoveredDevices, key = { it.address }) { device ->
                     ScannedDeviceRow(
                         device = device,
                         isCurrentlyConnected = bleState.isConnected && bleState.connectedDeviceAddress == device.address,
-                        onConnect = { onConnectDevice(device.address, device.name) }
+                        onConnect = { onConnectDevice(device.address, device.name) },
+                        onPairAndConnect = { onPairAndConnectDevice(device.address, device.name) }
                     )
                 }
+            }
+
+            // Tripper Connection Troubleshooter, Handshake Log & GATT Characteristic Picker
+            item {
+                BleDiagnosticsSection(
+                    bleState = bleState,
+                    onOpenBluetoothSettings = onOpenBluetoothSettings,
+                    onSelectCharacteristic = onSelectGattCharacteristic
+                )
             }
 
             // External Map Bridge (Google Maps / Mappls / Waze) & Background Call / Music HUD Card
@@ -705,7 +779,8 @@ private fun ConnectedPodCard(
 private fun ScannedDeviceRow(
     device: ScannedPodDevice,
     isCurrentlyConnected: Boolean,
-    onConnect: () -> Unit
+    onConnect: () -> Unit,
+    onPairAndConnect: () -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -725,15 +800,18 @@ private fun ScannedDeviceRow(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
                     Text(
                         text = device.name,
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (device.isLikelyTripper) {
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "TRIPPER",
                             fontFamily = JetBrainsMonoFamily,
@@ -746,6 +824,19 @@ private fun ScannedDeviceRow(
                                 .padding(horizontal = 5.dp, vertical = 2.dp)
                         )
                     }
+                    if (device.isBonded) {
+                        Text(
+                            text = if (device.isSystemConnected) "OS LINKED" else "PAIRED",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = PodMint,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(PodMint.copy(alpha = 0.14f))
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -754,23 +845,35 @@ private fun ScannedDeviceRow(
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Icon(Icons.Filled.SignalCellularAlt, contentDescription = null, tint = PodMint, modifier = Modifier.size(13.dp))
-                    Text(
-                        text = "${device.rssi} dBm",
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 11.sp,
-                        color = PodMint
-                    )
+                    if (device.rssi != 0) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Icon(Icons.Filled.SignalCellularAlt, contentDescription = null, tint = PodMint, modifier = Modifier.size(13.dp))
+                        Text(
+                            text = "${device.rssi} dBm",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 11.sp,
+                            color = PodMint
+                        )
+                    }
                 }
             }
             Spacer(modifier = Modifier.width(8.dp))
-            Button(
-                onClick = onConnect,
-                enabled = !isCurrentlyConnected,
-                modifier = Modifier.height(48.dp)
-            ) {
-                Text(if (isCurrentlyConnected) "Synced" else "Connect")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!device.isBonded && !isCurrentlyConnected) {
+                    OutlinedButton(
+                        onClick = onPairAndConnect,
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("Pair", fontSize = 12.sp)
+                    }
+                }
+                Button(
+                    onClick = onConnect,
+                    enabled = !isCurrentlyConnected,
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text(if (isCurrentlyConnected) "Synced" else "Connect", fontSize = 12.sp)
+                }
             }
         }
     }
