@@ -117,6 +117,10 @@ jobs:
         run: gradle :app:testDebugUnitTest --tests "com.example.ExampleRobolectricTest" --no-daemon --no-configuration-cache --stacktrace
 
       - name: Build compressed & signed Release APK (R8 minified)
+        env:
+          APP_VERSION_NAME: "1.0.${{ github.run_number }}"
+          APP_VERSION_CODE: "${{ github.run_number }}"
+          GITHUB_UPDATE_REPO: "${{ github.repository }}"
         run: gradle :app:assembleRelease --no-daemon --no-configuration-cache --stacktrace
 
       - name: Verify APK signature, non-debuggable flag & Google Play Protect compliance

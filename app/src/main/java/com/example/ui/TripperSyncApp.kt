@@ -75,6 +75,7 @@ import com.example.domain.model.AppUpdateStatus
 import com.example.domain.model.EtaDisplayMode
 import com.example.domain.model.NightDisplayMode
 import com.example.domain.model.TripHistoryRecord
+import com.example.ui.components.AppUpdateDialog
 import com.example.ui.components.GloveModeOverlay
 import com.example.ui.components.PermissionSetupModalSheet
 import com.example.ui.screens.CockpitScreen
@@ -503,6 +504,7 @@ fun TripperSyncApp(
                                     onOpenNavigate = { navigateToTab(ROUTE_NAVIGATE) },
                                     onOpenTrips = { navigateToTab(ROUTE_TRIPS) },
                                     onOpenPodBle = { navigateToTab(ROUTE_POD) },
+                                    onOpenUpdateDialog = viewModel::openUpdateDialog,
                                     onOpenPermissionSheet = { showPermissionSheet = true },
                                     onResumeOfflineRoute = { viewModel.loadOfflineCachedRouteAndStart() },
                                     onSelectRecent = { dest ->
@@ -683,7 +685,10 @@ fun TripperSyncApp(
                                     onSetShowAllBle = viewModel::setShowAllBleDevices,
                                     onSaveCustomUuids = viewModel::saveCustomUuids,
                                     onSaveGithubUpdateRepo = viewModel::saveGithubUpdateRepo,
-                                    onCheckForUpdates = viewModel::checkForGitHubUpdates,
+                                    onResetGithubUpdateRepo = viewModel::resetGithubRepoToBuildDefault,
+                                    onSetAutoCheckUpdatesOnLaunch = viewModel::setAutoCheckUpdatesOnLaunch,
+                                    onSetIncludePrereleaseUpdates = viewModel::setIncludePrereleaseUpdates,
+                                    onCheckForUpdates = { repo -> viewModel.checkForGitHubUpdates(repo, silent = false) },
                                     onOpenGitHubUrl = viewModel::openGitHubReleaseUrl
                                 )
                             }
@@ -727,6 +732,19 @@ fun TripperSyncApp(
                     onOpenLocationSettings = viewModel::openLocationSettings,
                     onRequestNotifications = { requestNotificationPermission() },
                     onOpenAppSettings = viewModel::openAppDetailsSettings
+                )
+            }
+
+            // In-App GitHub Release Self-Update Prompt
+            val availableRelease = (appUpdateState.status as? AppUpdateStatus.UpdateAvailable)?.release
+            if (appUpdateState.showUpdateDialog && availableRelease != null && !isGloveModeActive) {
+                AppUpdateDialog(
+                    currentVersionName = appUpdateState.currentVersionName,
+                    release = availableRelease,
+                    onDownloadUpdate = viewModel::openGitHubReleaseUrl,
+                    onOpenReleaseNotes = viewModel::openGitHubReleaseUrl,
+                    onSkipVersion = viewModel::skipAvailableUpdateVersion,
+                    onDismiss = viewModel::dismissUpdateDialog
                 )
             }
         }

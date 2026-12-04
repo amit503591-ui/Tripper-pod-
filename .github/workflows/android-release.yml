@@ -48,8 +48,27 @@ jobs:
             fi
             SHOULD_PUBLISH="${{ inputs.publish_release }}"
           fi
+          VERSION_NAME="${TAG#v}"
+          VERSION_NAME="${VERSION_NAME#V}"
+          if [[ "${VERSION_NAME}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            VERSION_CODE=$((10#${MAJOR} * 10000 + 10#${MINOR} * 100 + 10#${PATCH}))
+          else
+            VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          fi
+          if [ "${VERSION_CODE}" -lt 2 ]; then
+            VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
           echo "publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
+          echo "APP_VERSION_NAME=${VERSION_NAME}" >> "${GITHUB_ENV}"
+          echo "APP_VERSION_CODE=${VERSION_CODE}" >> "${GITHUB_ENV}"
+          echo "GITHUB_UPDATE_REPO=${GITHUB_REPOSITORY}" >> "${GITHUB_ENV}"
+          echo "Resolved release ${TAG} -> versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, repo=${GITHUB_REPOSITORY}"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -200,6 +219,7 @@ jobs:
             echo ""
             echo "- **Signed Release APK:** \`TripperSync-${{ steps.version.outputs.tag }}-release.apk\` (${APK_SIZE}, R8 minified & resource-shrunk)"
             echo "- **Signed Play Store AAB:** \`TripperSync-${{ steps.version.outputs.tag }}-release.aab\` (${AAB_SIZE})"
+            echo "- **Embedded Version / Repo:** \`v${{ steps.version.outputs.version_name }}\` (code \`${{ steps.version.outputs.version_code }}\`) · \`${{ github.repository }}\`"
             echo "- **Signing Mode:** \`${{ steps.signing.outputs.mode }}\`"
             echo "- **Play Protect Audit:** Passed (v2/v3 signed, non-debuggable, zero prohibited permissions)"
             if [ "${{ steps.signing.outputs.mode }}" = "ephemeral" ]; then

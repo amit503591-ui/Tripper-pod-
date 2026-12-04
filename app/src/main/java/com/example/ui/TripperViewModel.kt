@@ -155,13 +155,21 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private val _permissionState = MutableStateFlow(computePermissionState())
     val permissionState: StateFlow<DevicePermissionState> = _permissionState.asStateFlow()
 
+    private val buildDefaultGithubRepo: String =
+        GitHubUpdateRepository.normalizeRepositorySlug(BuildConfig.GITHUB_UPDATE_REPO).orEmpty()
+
     private val _appUpdateState = MutableStateFlow(
         AppUpdateState(
             currentVersionName = BuildConfig.VERSION_NAME,
-            currentVersionCode = BuildConfig.VERSION_CODE
+            currentVersionCode = BuildConfig.VERSION_CODE,
+            buildCommitSha = BuildConfig.BUILD_COMMIT_SHA,
+            buildDefaultRepoSlug = buildDefaultGithubRepo,
+            repositorySlug = buildDefaultGithubRepo
         )
     )
     val appUpdateState: StateFlow<AppUpdateState> = _appUpdateState.asStateFlow()
+
+    private var hasRunLaunchUpdateCheck: Boolean = false
 
     private val _uiNotice = MutableStateFlow<String?>(null)
     val uiNotice: StateFlow<String?> = _uiNotice.asStateFlow()
@@ -232,8 +240,22 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                     podAddress = prefs.savedPodAddress,
                     podName = prefs.savedPodName
                 )
-                if (prefs.githubUpdateRepo.isNotBlank()) {
-                    _appUpdateState.update { it.copy(repositorySlug = prefs.githubUpdateRepo) }
+                val effectiveRepo = prefs.githubUpdateRepo.ifBlank { buildDefaultGithubRepo }
+                _appUpdateState.update {
+                    it.copy(
+                        repositorySlug = effectiveRepo,
+                        autoCheckOnLaunch = prefs.autoCheckUpdatesOnLaunch,
+                        includePrereleases = prefs.includePrereleaseUpdates,
+                        skippedVersionTag = prefs.skippedUpdateTag
+                    )
+                }
+                if (!hasRunLaunchUpdateCheck &&
+                    prefs.autoCheckUpdatesOnLaunch &&
+                    effectiveRepo.isNotBlank() &&
+                    _isDeviceOnline.value
+                ) {
+                    hasRunLaunchUpdateCheck = true
+                    checkForGitHubUpdates(overrideRepo = effectiveRepo, silent = true)
                 }
             }
         }
@@ -693,7 +715,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     fun hasBlePermissions(): Boolean = bleManager.hasBleScanPermissions()
     fun hasLocationPermission(): Boolean = locationTracker.hasLocationPermission()
 
-    // --- GitHub Releases Direct APK Updater ---
+    // --- GitHub Releases In-App Self-Updater (Play-Protect Compliant) ---
 
     fun saveGithubUpdateRepo(rawRepo: String) {
         val normalized = GitHubUpdateRepository.normalizeRepositorySlug(rawRepo) ?: rawRepo.trim()
@@ -703,54 +725,132 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun checkForGitHubUpdates(overrideRepo: String? = null) {
+    fun resetGithubRepoToBuildDefault() {
+        val def = buildDefaultGithubRepo
+        _appUpdateState.update { it.copy(repositorySlug = def) }
+        viewModelScope.launch {
+            prefsRepo.setGithubUpdateRepo(def)
+        }
+    }
+
+    fun setAutoCheckUpdatesOnLaunch(enabled: Boolean) {
+        _appUpdateState.update { it.copy(autoCheckOnLaunch = enabled) }
+        viewModelScope.launch {
+            prefsRepo.setAutoCheckUpdatesOnLaunch(enabled)
+        }
+    }
+
+    fun setIncludePrereleaseUpdates(enabled: Boolean) {
+        _appUpdateState.update { it.copy(includePrereleases = enabled) }
+        viewModelScope.launch {
+            prefsRepo.setIncludePrereleaseUpdates(enabled)
+        }
+    }
+
+    fun openUpdateDialog() {
+        if (_appUpdateState.value.status is AppUpdateStatus.UpdateAvailable) {
+            _appUpdateState.update { it.copy(showUpdateDialog = true) }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _appUpdateState.update { it.copy(showUpdateDialog = false) }
+    }
+
+    fun skipAvailableUpdateVersion() {
+        val available = _appUpdateState.value.status as? AppUpdateStatus.UpdateAvailable ?: return
+        _appUpdateState.update {
+            it.copy(
+                skippedVersionTag = available.release.tagName,
+                showUpdateDialog = false
+            )
+        }
+        viewModelScope.launch {
+            prefsRepo.setSkippedUpdateTag(available.release.tagName)
+        }
+        postNotice("Skipped ${available.release.tagName} — check manually anytime in Pod → App Updates")
+    }
+
+    fun checkForGitHubUpdates(overrideRepo: String? = null, silent: Boolean = false) {
         val raw = (overrideRepo ?: _appUpdateState.value.repositorySlug).trim()
         val normalized = GitHubUpdateRepository.normalizeRepositorySlug(raw)
         if (normalized == null) {
-            _appUpdateState.update {
-                it.copy(
-                    status = AppUpdateStatus.Error(
-                        "Enter a valid GitHub repository as owner/repo (e.g. username/tripper-sync)."
+            if (!silent) {
+                _appUpdateState.update {
+                    it.copy(
+                        status = AppUpdateStatus.Error(
+                            "Enter a valid GitHub repository as owner/repo (e.g. username/tripper-sync)."
+                        )
                     )
-                )
+                }
             }
             return
         }
 
+        val includePre = _appUpdateState.value.includePrereleases
         _appUpdateState.update {
             it.copy(
                 repositorySlug = normalized,
-                status = AppUpdateStatus.Checking
+                status = if (silent && it.status is AppUpdateStatus.UpdateAvailable) it.status else AppUpdateStatus.Checking
             )
         }
 
         viewModelScope.launch {
-            prefsRepo.setGithubUpdateRepo(normalized)
-            when (val res = updateRepo.fetchLatestRelease(normalized, BuildConfig.VERSION_NAME)) {
+            if (!silent) {
+                prefsRepo.setGithubUpdateRepo(normalized)
+            }
+            when (
+                val res = updateRepo.fetchLatestRelease(
+                    rawRepositorySlug = normalized,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    includePrereleases = includePre
+                )
+            ) {
                 is ReleaseCheckResult.UpToDate -> {
                     _appUpdateState.update {
                         it.copy(
                             status = AppUpdateStatus.UpToDate(res.latestTag),
+                            showUpdateDialog = false,
                             lastCheckedMs = System.currentTimeMillis()
                         )
                     }
-                    postNotice("Tripper Sync is already up to date (${res.latestTag})")
+                    if (!silent) {
+                        postNotice("Tripper Sync is already up to date (${res.latestTag})")
+                    }
                 }
                 is ReleaseCheckResult.UpdateAvailable -> {
+                    val skipped = _appUpdateState.value.skippedVersionTag
+                    val shouldPopup = !silent || (
+                        !res.release.tagName.equals(skipped, ignoreCase = true) &&
+                            _activeRoute.value == null &&
+                            !_isGloveModeActive.value
+                        )
                     _appUpdateState.update {
                         it.copy(
                             status = AppUpdateStatus.UpdateAvailable(res.release),
+                            showUpdateDialog = shouldPopup,
                             lastCheckedMs = System.currentTimeMillis()
                         )
                     }
-                    postNotice("Update available: ${res.release.tagName}")
+                    if (!silent) {
+                        postNotice("Update available: ${res.release.tagName}")
+                    }
                 }
                 is ReleaseCheckResult.Failure -> {
-                    _appUpdateState.update {
-                        it.copy(
-                            status = AppUpdateStatus.Error(res.message),
-                            lastCheckedMs = System.currentTimeMillis()
-                        )
+                    if (silent) {
+                        _appUpdateState.update {
+                            it.copy(
+                                status = if (it.status is AppUpdateStatus.Checking) AppUpdateStatus.Idle else it.status,
+                                lastCheckedMs = System.currentTimeMillis()
+                            )
+                        }
+                    } else {
+                        _appUpdateState.update {
+                            it.copy(
+                                status = AppUpdateStatus.Error(res.message),
+                                lastCheckedMs = System.currentTimeMillis()
+                            )
+                        }
                     }
                 }
             }
@@ -759,6 +859,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     fun openGitHubReleaseUrl(url: String) {
         if (!GitHubUpdateRepository.isTrustedGitHubUrl(url)) return
+        _appUpdateState.update { it.copy(showUpdateDialog = false) }
         runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

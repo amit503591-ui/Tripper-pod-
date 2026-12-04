@@ -139,6 +139,9 @@ fun PodBleScreen(
     onSetShowAllBle: (Boolean) -> Unit,
     onSaveCustomUuids: (String, String) -> Unit,
     onSaveGithubUpdateRepo: (String) -> Unit,
+    onResetGithubUpdateRepo: () -> Unit,
+    onSetAutoCheckUpdatesOnLaunch: (Boolean) -> Unit,
+    onSetIncludePrereleaseUpdates: (Boolean) -> Unit,
     onCheckForUpdates: (String) -> Unit,
     onOpenGitHubUrl: (String) -> Unit
 ) {
@@ -422,6 +425,9 @@ fun PodBleScreen(
                     AppUpdateSection(
                         updateState = appUpdateState,
                         onSaveRepository = onSaveGithubUpdateRepo,
+                        onResetToBuildRepo = onResetGithubUpdateRepo,
+                        onSetAutoCheckOnLaunch = onSetAutoCheckUpdatesOnLaunch,
+                        onSetIncludePrereleases = onSetIncludePrereleaseUpdates,
                         onCheckForUpdates = onCheckForUpdates,
                         onOpenGitHubUrl = onOpenGitHubUrl
                     )

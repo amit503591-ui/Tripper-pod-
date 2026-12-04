@@ -157,6 +157,7 @@ fun CockpitScreen(
     onOpenNavigate: () -> Unit,
     onOpenTrips: () -> Unit,
     onOpenPodBle: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
     onOpenPermissionSheet: () -> Unit,
     onResumeOfflineRoute: () -> Unit,
     onSelectRecent: (SavedDestination) -> Unit,
@@ -250,7 +251,7 @@ fun CockpitScreen(
             } else if (appUpdateState.status is AppUpdateStatus.UpdateAvailable) {
                 val tag = (appUpdateState.status as AppUpdateStatus.UpdateAvailable).release.tagName
                 Spacer(modifier = Modifier.height(12.dp))
-                MinimalUpdatePill(tagName = tag, onClick = onOpenPodBle)
+                MinimalUpdatePill(tagName = tag, onClick = onOpenUpdateDialog)
             }
 
             AnimatedVisibility(

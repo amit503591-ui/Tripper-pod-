@@ -129,8 +129,33 @@ class ExampleUnitTest {
 
         assertTrue(com.example.data.update.GitHubUpdateRepository.isNewerVersion("v1.1.0", "1.0"))
         assertTrue(com.example.data.update.GitHubUpdateRepository.isNewerVersion("2.0.0", "1.9.9"))
+        assertTrue(com.example.data.update.GitHubUpdateRepository.isNewerVersion("v1.2.0", "1.2.0-beta.1"))
+        assertFalse(com.example.data.update.GitHubUpdateRepository.isNewerVersion("v1.2.0-beta.1", "1.2.0"))
         assertFalse(com.example.data.update.GitHubUpdateRepository.isNewerVersion("v1.0.0", "1.0"))
         assertFalse(com.example.data.update.GitHubUpdateRepository.isNewerVersion("v0.9.5", "1.0"))
+
+        assertEquals(
+            "TripperSync-v1.2.0-arm64-v8a-release.apk",
+            com.example.data.update.GitHubUpdateRepository.selectBestApkName(
+                apkNames = listOf(
+                    "TripperSync-v1.2.0-debug.apk",
+                    "TripperSync-v1.2.0-x86_64-release.apk",
+                    "TripperSync-v1.2.0-arm64-v8a-release.apk"
+                ),
+                supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+            )
+        )
+        assertEquals(
+            "TripperSync-v1.2.0-release.apk",
+            com.example.data.update.GitHubUpdateRepository.selectBestApkName(
+                apkNames = listOf(
+                    "TripperSync-v1.2.0-debug.apk",
+                    "TripperSync-v1.2.0-x86_64-release.apk",
+                    "TripperSync-v1.2.0-release.apk"
+                ),
+                supportedAbis = listOf("arm64-v8a")
+            )
+        )
 
         val fakeHash = "a".repeat(64)
         val sums = "$fakeHash  TripperSync-v1.1.0-release.apk\n"

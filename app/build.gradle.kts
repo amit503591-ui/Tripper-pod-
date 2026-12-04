@@ -16,8 +16,19 @@ android {
     applicationId = "com.aistudio.trippersync.vrmkqx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val resolvedVersionCode = (project.findProperty("appVersionCode") as? String
+      ?: System.getenv("APP_VERSION_CODE"))?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+    val resolvedVersionName = (project.findProperty("appVersionName") as? String
+      ?: System.getenv("APP_VERSION_NAME"))?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0"
+    val resolvedGithubRepo = (project.findProperty("githubUpdateRepo") as? String
+      ?: System.getenv("GITHUB_UPDATE_REPO")
+      ?: System.getenv("GITHUB_REPOSITORY"))?.trim().orEmpty()
+    val resolvedCommitSha = (System.getenv("GITHUB_SHA") ?: "local").take(7)
+
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
+    buildConfigField("String", "GITHUB_UPDATE_REPO", "\"${resolvedGithubRepo.replace("\"", "")}\"")
+    buildConfigField("String", "BUILD_COMMIT_SHA", "\"${resolvedCommitSha.replace("\"", "")}\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

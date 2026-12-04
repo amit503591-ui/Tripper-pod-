@@ -34,7 +34,8 @@ data class GitHubReleaseInfo(
     val apkName: String,
     val apkDownloadUrl: String,
     val apkSizeBytes: Long,
-    val expectedSha256: String? = null
+    val expectedSha256: String? = null,
+    val isPrerelease: Boolean = false
 )
 
 sealed interface AppUpdateStatus {
@@ -48,7 +49,13 @@ sealed interface AppUpdateStatus {
 data class AppUpdateState(
     val currentVersionName: String = "1.0",
     val currentVersionCode: Int = 1,
+    val buildCommitSha: String = "local",
+    val buildDefaultRepoSlug: String = "",
     val repositorySlug: String = "",
+    val autoCheckOnLaunch: Boolean = true,
+    val includePrereleases: Boolean = false,
+    val skippedVersionTag: String = "",
+    val showUpdateDialog: Boolean = false,
     val status: AppUpdateStatus = AppUpdateStatus.Idle,
     val lastCheckedMs: Long = 0L
 )

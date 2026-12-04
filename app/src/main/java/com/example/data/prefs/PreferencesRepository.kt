@@ -150,6 +150,9 @@ class PreferencesRepository(private val appContext: Context) {
         val OFFLINE_CACHED_ROUTE = stringPreferencesKey("offline_cached_route")
         val TRIP_HISTORY_JSON = stringPreferencesKey("trip_history_json")
         val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
+        val AUTO_CHECK_UPDATES_ON_LAUNCH = booleanPreferencesKey("auto_check_updates_on_launch")
+        val INCLUDE_PRERELEASE_UPDATES = booleanPreferencesKey("include_prerelease_updates")
+        val SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag")
         val BIKE_BASE_ODOMETER_KM = doublePreferencesKey("bike_base_odometer_km")
         val SAVED_PLACES_JSON = stringPreferencesKey("saved_places_json")
         val MAINTENANCE_TASKS_JSON = stringPreferencesKey("maintenance_tasks_json")
@@ -189,6 +192,9 @@ class PreferencesRepository(private val appContext: Context) {
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
             showAllBleDevices = prefs[Keys.SHOW_ALL_BLE] ?: false,
             githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO] ?: "",
+            autoCheckUpdatesOnLaunch = prefs[Keys.AUTO_CHECK_UPDATES_ON_LAUNCH] ?: true,
+            includePrereleaseUpdates = prefs[Keys.INCLUDE_PRERELEASE_UPDATES] ?: false,
+            skippedUpdateTag = prefs[Keys.SKIPPED_UPDATE_TAG] ?: "",
             bikeBaseOdometerKm = (prefs[Keys.BIKE_BASE_ODOMETER_KM] ?: 0.0).coerceAtLeast(0.0),
             savedPlaces = decodeSavedPlaces(prefs[Keys.SAVED_PLACES_JSON].orEmpty()),
             maintenanceTasks = decodeMaintenanceTasks(prefs[Keys.MAINTENANCE_TASKS_JSON]),
@@ -324,6 +330,18 @@ class PreferencesRepository(private val appContext: Context) {
 
     suspend fun setGithubUpdateRepo(repoSlug: String) {
         appContext.tripperDataStore.edit { it[Keys.GITHUB_UPDATE_REPO] = repoSlug.trim() }
+    }
+
+    suspend fun setAutoCheckUpdatesOnLaunch(enabled: Boolean) {
+        appContext.tripperDataStore.edit { it[Keys.AUTO_CHECK_UPDATES_ON_LAUNCH] = enabled }
+    }
+
+    suspend fun setIncludePrereleaseUpdates(enabled: Boolean) {
+        appContext.tripperDataStore.edit { it[Keys.INCLUDE_PRERELEASE_UPDATES] = enabled }
+    }
+
+    suspend fun setSkippedUpdateTag(tag: String) {
+        appContext.tripperDataStore.edit { it[Keys.SKIPPED_UPDATE_TAG] = tag.trim() }
     }
 
     suspend fun saveOfflineRoute(route: ActiveRoute) {

@@ -8,17 +8,22 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -27,7 +32,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,17 +58,24 @@ import com.example.ui.theme.CopperAmber
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PodMint
 import com.example.ui.theme.SignalCrimson
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 /**
- * Play-Protect-compliant GitHub Releases update checker card.
- * Checks the latest signed GitHub Release over HTTPS and opens verified GitHub release/APK links
- * in the system browser (no REQUEST_INSTALL_PACKAGES permission required).
+ * Play-Protect-compliant GitHub Releases in-app self-update panel.
+ * Reads the build's embedded GitHub repository automatically (when built in GitHub Actions),
+ * supports auto-check on launch and optional pre-release channels, verifies HTTPS GitHub hosts
+ * and published SHA-256 checksums, and opens verified signed APK links via Android's browser
+ * (zero REQUEST_INSTALL_PACKAGES permission or dynamic code loading).
  */
 @Composable
 fun AppUpdateSection(
     updateState: AppUpdateState,
     onSaveRepository: (String) -> Unit,
+    onResetToBuildRepo: () -> Unit,
+    onSetAutoCheckOnLaunch: (Boolean) -> Unit,
+    onSetIncludePrereleases: (Boolean) -> Unit,
     onCheckForUpdates: (String) -> Unit,
     onOpenGitHubUrl: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -76,6 +90,10 @@ fun AppUpdateSection(
 
     val status = updateState.status
     val isChecking = status is AppUpdateStatus.Checking
+    val lastCheckedLabel = remember(updateState.lastCheckedMs) {
+        if (updateState.lastCheckedMs <= 0L) null
+        else SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(updateState.lastCheckedMs))
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -113,11 +131,19 @@ fun AppUpdateSection(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Installed v${updateState.currentVersionName} (Build ${updateState.currentVersionCode})",
+                            text = "v${updateState.currentVersionName} · Build ${updateState.currentVersionCode} · ${updateState.buildCommitSha}",
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (lastCheckedLabel != null) {
+                            Text(
+                                text = "Last checked $lastCheckedLabel",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 9.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -132,11 +158,45 @@ fun AppUpdateSection(
                 singleLine = true,
                 enabled = !isChecking,
                 supportingText = {
-                    Text("Checks latest signed GitHub Release APK and opens verified GitHub links in your browser.")
+                    val hint = if (updateState.buildDefaultRepoSlug.isNotBlank()) {
+                        "Build default: ${updateState.buildDefaultRepoSlug}"
+                    } else {
+                        "Auto-filled when built via GitHub Actions, or enter owner/repo manually."
+                    }
+                    Text(hint)
                 },
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("github_repo_input")
+            )
+
+            if (updateState.buildDefaultRepoSlug.isNotBlank() &&
+                !repoInput.equals(updateState.buildDefaultRepoSlug, ignoreCase = true)
+            ) {
+                TextButton(
+                    onClick = {
+                        repoInput = updateState.buildDefaultRepoSlug
+                        onResetToBuildRepo()
+                    },
+                    modifier = Modifier.testTag("reset_build_repo_button")
+                ) {
+                    Text("Use Build Repository (${updateState.buildDefaultRepoSlug})", fontSize = 12.sp)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            UpdateToggleRow(
+                title = "Auto-check on launch",
+                subtitle = "Silently checks GitHub Releases when online",
+                checked = updateState.autoCheckOnLaunch,
+                onCheckedChange = onSetAutoCheckOnLaunch
+            )
+            UpdateToggleRow(
+                title = "Include pre-releases (beta)",
+                subtitle = "Receive early GitHub pre-release builds",
+                checked = updateState.includePrereleases,
+                onCheckedChange = onSetIncludePrereleases
             )
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -252,6 +312,151 @@ fun AppUpdateSection(
     }
 }
 
+/**
+ * In-app modal prompt shown when a newer signed GitHub Release is discovered on launch
+ * or when the rider taps the update badge on the Ride screen.
+ */
+@Composable
+fun AppUpdateDialog(
+    currentVersionName: String,
+    release: GitHubReleaseInfo,
+    onDownloadUpdate: (String) -> Unit,
+    onOpenReleaseNotes: (String) -> Unit,
+    onSkipVersion: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.NewReleases,
+                contentDescription = "Update Available",
+                tint = PodMint,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = if (release.isPrerelease) "Beta Update Available" else "Update Available",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Text(
+                    text = "v$currentVersionName → ${release.tagName}",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = PodMint
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = release.releaseName,
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    text = "Signed APK: ${release.apkName} · ${formatBytes(release.apkSizeBytes)}",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!release.expectedSha256.isNullOrBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.VerifiedUser,
+                            contentDescription = "SHA-256 Verified",
+                            tint = PodMint,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "SHA-256: ${release.expectedSha256.take(20)}…",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.sp,
+                            color = PodMint
+                        )
+                    }
+                }
+                if (release.releaseNotes.isNotBlank()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        text = release.releaseNotes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState())
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(
+                        onClick = { onOpenReleaseNotes(release.htmlUrl) },
+                        modifier = Modifier.testTag("dialog_view_github_release_button")
+                    ) {
+                        Text("GitHub Release", fontSize = 12.sp)
+                    }
+                    TextButton(
+                        onClick = onSkipVersion,
+                        modifier = Modifier.testTag("dialog_skip_version_button")
+                    ) {
+                        Text("Skip ${release.tagName}", fontSize = 12.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onDownloadUpdate(release.apkDownloadUrl) },
+                modifier = Modifier.height(48.dp).testTag("dialog_download_update_button")
+            ) {
+                Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Update Now")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.height(48.dp).testTag("dialog_later_update_button")
+            ) {
+                Text("Later")
+            }
+        }
+    )
+}
+
+@Composable
+private fun UpdateToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
 @Composable
 private fun ReleaseDetailsBanner(
     release: GitHubReleaseInfo,
@@ -271,11 +476,15 @@ private fun ReleaseDetailsBanner(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "SIGNED RELEASE · ${release.tagName}",
+                    text = if (release.isPrerelease) {
+                        "PRE-RELEASE · ${release.tagName}"
+                    } else {
+                        "SIGNED RELEASE · ${release.tagName}"
+                    },
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = PodMint
+                    color = if (release.isPrerelease) CopperAmber else PodMint
                 )
                 Text(
                     text = release.releaseName,

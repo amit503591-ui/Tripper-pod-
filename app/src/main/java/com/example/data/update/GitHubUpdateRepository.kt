@@ -1,9 +1,11 @@
 package com.example.data.update
 
+import android.os.Build
 import com.example.domain.model.GitHubReleaseInfo
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -38,10 +40,11 @@ sealed interface ReleaseCheckResult {
 }
 
 /**
- * Play-Protect-compliant GitHub Releases update checker.
- * Queries the GitHub Releases API over HTTPS, verifies release URLs strictly against official
- * GitHub hosts, reads optional SHA256SUMS.txt metadata, and opens the trusted release link in
- * the device browser via standard ACTION_VIEW (no REQUEST_INSTALL_PACKAGES or in-app DCL).
+ * Play-Protect-compliant GitHub Releases self-update checker.
+ * Supports stable & optional pre-release channels, ABI-aware signed Release APK selection,
+ * optional SHA256SUMS.txt metadata parsing, and strict HTTPS verification against official
+ * GitHub hosts (launches verified release/APK URLs via standard ACTION_VIEW with zero
+ * REQUEST_INSTALL_PACKAGES permission or dynamic code loading).
  */
 class GitHubUpdateRepository {
 
@@ -53,6 +56,9 @@ class GitHubUpdateRepository {
 
     private val moshi = Moshi.Builder().build()
     private val releaseAdapter = moshi.adapter(GitHubLatestReleaseDto::class.java)
+    private val releaseListAdapter = moshi.adapter<List<GitHubLatestReleaseDto>>(
+        Types.newParameterizedType(List::class.java, GitHubLatestReleaseDto::class.java)
+    )
 
     companion object {
         private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
@@ -63,6 +69,7 @@ class GitHubUpdateRepository {
             "release-assets.githubusercontent.com",
             "github-releases.githubusercontent.com"
         )
+        private val KNOWN_ABI_TOKENS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
         /**
          * Normalizes a user-provided GitHub repository identifier (either `owner/repo` or
@@ -91,8 +98,8 @@ class GitHubUpdateRepository {
         }
 
         /**
-         * Compares semantic release tags (e.g. `v1.2.0`, `1.0.3`, `v2.0-beta`) against the installed
-         * `versionName`. Returns true only when [remoteTag] represents a strictly newer version.
+         * Compares semantic release tags (e.g. `v1.2.0`, `1.0.3`, `v2.0-beta.1`) against the
+         * installed `versionName`. Returns true only when [remoteTag] is strictly newer.
          */
         fun isNewerVersion(remoteTag: String, currentVersionName: String): Boolean {
             val remoteParts = extractNumericVersionParts(remoteTag)
@@ -108,7 +115,10 @@ class GitHubUpdateRepository {
                 val c = currentParts.getOrElse(i) { 0 }
                 if (r != c) return r > c
             }
-            return false
+            // Same numeric triplet: stable release beats pre-release of the same version
+            val remoteIsPre = remoteTag.contains('-')
+            val currentIsPre = currentVersionName.contains('-')
+            return currentIsPre && !remoteIsPre
         }
 
         private fun extractNumericVersionParts(version: String): List<Int> {
@@ -139,18 +149,54 @@ class GitHubUpdateRepository {
             }
             return null
         }
+
+        /**
+         * Picks the best signed Release APK asset from a list of `(name, url)` candidates,
+         * prioritizing non-debug signed releases and matching device ABIs or universal builds.
+         */
+        fun selectBestApkName(
+            apkNames: List<String>,
+            supportedAbis: List<String> = currentDeviceAbis()
+        ): String? {
+            if (apkNames.isEmpty()) return null
+            val nonDebug = apkNames.filterNot { it.contains("debug", ignoreCase = true) }
+            val pool = nonDebug.ifEmpty { apkNames }
+            val releasePool = pool.filter { it.contains("release", ignoreCase = true) }.ifEmpty { pool }
+
+            // 1. Exact primary ABI match (e.g. arm64-v8a)
+            for (abi in supportedAbis) {
+                releasePool.firstOrNull { it.contains(abi, ignoreCase = true) }?.let { return it }
+            }
+            // 2. Universal APK (no ABI token or explicitly universal)
+            releasePool.firstOrNull { name ->
+                name.contains("universal", ignoreCase = true) ||
+                    KNOWN_ABI_TOKENS.none { abi -> name.contains(abi, ignoreCase = true) }
+            }?.let { return it }
+
+            return releasePool.firstOrNull()
+        }
+
+        private fun currentDeviceAbis(): List<String> = runCatching {
+            Build.SUPPORTED_ABIS?.toList().orEmpty()
+        }.getOrDefault(emptyList())
     }
 
     suspend fun fetchLatestRelease(
         rawRepositorySlug: String,
-        currentVersionName: String
+        currentVersionName: String,
+        includePrereleases: Boolean = false
     ): ReleaseCheckResult = withContext(Dispatchers.IO) {
         val slug = normalizeRepositorySlug(rawRepositorySlug)
             ?: return@withContext ReleaseCheckResult.Failure(
                 "Enter a valid GitHub repository (owner/repo), e.g. myuser/tripper-sync."
             )
 
-        val apiUrl = "https://api.github.com/repos/$slug/releases/latest"
+        val apiUrl = if (includePrereleases) {
+            "https://api.github.com/repos/$slug/releases?per_page=10"
+        } else {
+            "https://api.github.com/repos/$slug/releases/latest"
+        }
+
         val request = Request.Builder()
             .url(apiUrl)
             .header("Accept", "application/vnd.github+json")
@@ -174,21 +220,27 @@ class GitHubUpdateRepository {
                 }
 
                 val body = response.body?.string().orEmpty()
-                val dto = releaseAdapter.fromJson(body)
-                    ?: return@withContext ReleaseCheckResult.Failure("Unexpected response from GitHub Releases API.")
+                val dto: GitHubLatestReleaseDto = if (includePrereleases) {
+                    val list = releaseListAdapter.fromJson(body).orEmpty()
+                        .filterNot { it.draft }
+                    list.firstOrNull { rel ->
+                        rel.assets.any { it.name.endsWith(".apk", ignoreCase = true) && isTrustedGitHubUrl(it.browserDownloadUrl) }
+                    } ?: list.firstOrNull()
+                        ?: return@withContext ReleaseCheckResult.Failure(
+                            "No published GitHub Releases found for $slug yet."
+                        )
+                } else {
+                    releaseAdapter.fromJson(body)
+                        ?: return@withContext ReleaseCheckResult.Failure("Unexpected response from GitHub Releases API.")
+                }
 
                 val apkAssets = dto.assets.filter { asset ->
                     asset.name.endsWith(".apk", ignoreCase = true) &&
                         isTrustedGitHubUrl(asset.browserDownloadUrl)
                 }
 
-                // Prefer signed release APKs over any other APK assets
-                val selectedApk = apkAssets.firstOrNull {
-                    it.name.contains("release", ignoreCase = true) &&
-                        !it.name.contains("debug", ignoreCase = true)
-                } ?: apkAssets.firstOrNull {
-                    !it.name.contains("debug", ignoreCase = true)
-                } ?: apkAssets.firstOrNull()
+                val bestName = selectBestApkName(apkAssets.map { it.name })
+                val selectedApk = apkAssets.firstOrNull { it.name == bestName }
                     ?: return@withContext ReleaseCheckResult.Failure(
                         "Latest release (${dto.tagName}) does not include a signed release .apk asset."
                     )
@@ -215,7 +267,8 @@ class GitHubUpdateRepository {
                         apkName = selectedApk.name,
                         apkDownloadUrl = selectedApk.browserDownloadUrl,
                         apkSizeBytes = selectedApk.size,
-                        expectedSha256 = expectedSha
+                        expectedSha256 = expectedSha,
+                        isPrerelease = dto.prerelease
                     )
                 )
             }
