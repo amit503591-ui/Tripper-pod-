@@ -265,6 +265,10 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             var wasConnected = false
             bleState.collect { state ->
+                val btLive = bleManager.isBluetoothEnabled()
+                if (_permissionState.value.isBluetoothEnabled != btLive) {
+                    _permissionState.update { it.copy(isBluetoothEnabled = btLive) }
+                }
                 if (state.isConnected && !wasConnected) {
                     val addr = state.connectedDeviceAddress
                     val name = state.connectedDeviceName
@@ -713,7 +717,19 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun hasBlePermissions(): Boolean = bleManager.hasBleScanPermissions()
+    fun isBluetoothEnabled(): Boolean = bleManager.isBluetoothEnabled()
     fun hasLocationPermission(): Boolean = locationTracker.hasLocationPermission()
+
+    fun copyBleDiagnosticsToClipboard() {
+        val report = com.example.data.ble.BleConnectionSupport.buildDiagnosticReport(bleState.value)
+        runCatching {
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("Tripper BLE Log", report))
+            postNotice("BLE diagnostic log copied to clipboard")
+        }.onFailure {
+            postNotice("Could not copy BLE log")
+        }
+    }
 
     // --- GitHub Releases In-App Self-Updater (Play-Protect Compliant) ---
 

@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothSocket
 import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
@@ -19,6 +20,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import java.io.OutputStream
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -93,8 +95,17 @@ class TripperBleManager(private val appContext: Context) {
     /** Live BluetoothDevice cache preserving BLE public/random address types across scan -> connect. */
     private val cachedDevices = ConcurrentHashMap<String, BluetoothDevice>()
 
+    private val gattLock = Any()
+    private val connectSessionGen = AtomicLong(0L)
+
+    @Volatile
+    private var activeSessionId: Long = 0L
     @Volatile
     private var activeGatt: BluetoothGatt? = null
+    @Volatile
+    private var activeRfcommSocket: BluetoothSocket? = null
+    @Volatile
+    private var activeRfcommOut: OutputStream? = null
     @Volatile
     private var txCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile
@@ -107,6 +118,7 @@ class TripperBleManager(private val appContext: Context) {
     private var connectTimeoutJob: Job? = null
     private var bondWatchdogJob: Job? = null
     private var postConnectSetupJob: Job? = null
+    private var rfcommMonitorJob: Job? = null
     private var rssiPollJob: Job? = null
     private var batteryPollJob: Job? = null
     private var autoReconnectJob: Job? = null
@@ -142,6 +154,7 @@ class TripperBleManager(private val appContext: Context) {
     private var waitingForBondBeforeConnect: Boolean = false
     private var waitingForBondBeforeDiscovery: Boolean = false
     private var autoBondTriedThisSession: Boolean = false
+    private var classicSppTriedThisSession: Boolean = false
 
     private val discoveredMap = LinkedHashMap<String, ScannedPodDevice>()
     private val packetIdGen = AtomicLong(1L)
@@ -197,6 +210,20 @@ class TripperBleManager(private val appContext: Context) {
 
                     handleBondStateTransition(device, bondState, prevBondState)
                 }
+
+                BluetoothDevice.ACTION_PAIRING_REQUEST -> {
+                    val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, -1)
+                    val addr = device?.address
+                    if (addr != null && addr.equals(activeTargetAddress, ignoreCase = true)) {
+                        appendDiagnostic("Android OS pairing prompt triggered (variant=$variant) — confirm 6-digit PIN on Pod")
+                    }
+                }
             }
         }
     }
@@ -206,6 +233,7 @@ class TripperBleManager(private val appContext: Context) {
             val filter = IntentFilter().apply {
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                 addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+                addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
             }
             // System Bluetooth broadcasts originate from the OS Bluetooth process;
             // RECEIVER_EXPORTED is required on Android 13–16 so ACTION_BOND_STATE_CHANGED is delivered.
@@ -255,7 +283,8 @@ class TripperBleManager(private val appContext: Context) {
                     }
                 } else if (waitingForBondBeforeDiscovery) {
                     waitingForBondBeforeDiscovery = false
-                    val gatt = activeGatt
+                    val gatt = synchronized(gattLock) { activeGatt }
+                    val sessionId = activeSessionId
                     if (gatt != null) {
                         serviceDiscoveryTriggered.set(false)
                         _state.update {
@@ -264,7 +293,7 @@ class TripperBleManager(private val appContext: Context) {
                                 statusMessage = "Paired! Discovering Tripper Pod services…"
                             )
                         }
-                        scheduleServiceDiscovery(gatt, delayMs = 600L)
+                        scheduleServiceDiscovery(gatt, sessionId, delayMs = 600L)
                     } else {
                         val target = activeTargetAddress ?: device.address
                         scope.launch {
@@ -731,11 +760,26 @@ class TripperBleManager(private val appContext: Context) {
         waitingForBondBeforeConnect = false
         waitingForBondBeforeDiscovery = false
         autoBondTriedThisSession = false
+        classicSppTriedThisSession = false
 
         activeTargetAddress = address
         activeTargetName = fallbackName
         activeAutoConnectMode = autoConnectOnIgnition
         currentAttemptCount = 0
+
+        val resolvedDevice = resolveBluetoothDevice(adapter, address)
+        val devType = try { resolvedDevice?.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN } catch (_: Exception) {
+            BluetoothDevice.DEVICE_TYPE_UNKNOWN
+        }
+        if (!autoConnectOnIgnition && devType == BluetoothDevice.DEVICE_TYPE_CLASSIC && resolvedDevice != null) {
+            classicSppTriedThisSession = true
+            attemptClassicSppConnect(
+                address = address,
+                fallbackName = fallbackName,
+                fallbackToBleOnFailure = true
+            )
+            return
+        }
 
         attemptGattConnect(
             address = address,
@@ -743,6 +787,21 @@ class TripperBleManager(private val appContext: Context) {
             autoConnectOnIgnition = autoConnectOnIgnition,
             attemptNumber = 1
         )
+    }
+
+    /**
+     * Checks whether a BluetoothGatt callback belongs to the active connection session.
+     * Atomically adopts `activeGatt` if Android fired `onConnectionStateChange` synchronously
+     * on a Binder thread before `connectGatt()` returned on Main — preventing self-closing races.
+     */
+    private fun isCurrentSession(sessionId: Long, gatt: BluetoothGatt): Boolean {
+        synchronized(gattLock) {
+            if (sessionId != activeSessionId) return false
+            if (activeGatt == null) {
+                activeGatt = gatt
+            }
+            return activeGatt === gatt
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -774,7 +833,13 @@ class TripperBleManager(private val appContext: Context) {
         activeTargetName = resolvedName
         val deviceType = try { device.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
         val deviceTypeLabel = BleConnectionSupport.formatDeviceType(deviceType)
-        val bondLabel = try { formatBondState(device.bondState) } catch (_: Exception) { "Unknown" }
+        val bondState = try { device.bondState } catch (_: Exception) { BluetoothDevice.BOND_NONE }
+        val bondLabel = formatBondState(bondState)
+        val osGattState = try {
+            bluetoothManager?.getConnectionState(device, BluetoothProfile.GATT) ?: BluetoothProfile.STATE_DISCONNECTED
+        } catch (_: Exception) {
+            BluetoothProfile.STATE_DISCONNECTED
+        }
         val strategy = BleConnectionSupport.chooseConnectStrategy(
             attemptNumber = attemptNumber,
             deviceType = deviceType,
@@ -783,12 +848,19 @@ class TripperBleManager(private val appContext: Context) {
 
         connectJob?.cancel()
         connectJob = scope.launch {
-            // Synchronously stop scan, cancel classic discovery & close old GATT on Main thread FIRST
+            // Synchronously stop scan, cancel classic discovery & close old GATT/SPP on Main thread FIRST
             stopScanOnMain(updateState = false)
             disconnectInternal(updateState = false, keepAutoReconnect = false)
 
             // Mandatory radio settle delay prevents Android GATT 133 / 62 after scan stop / close
             delay(strategy.settleDelayMs)
+
+            // Allocate a fresh monotonic session ID AFTER old links are closed
+            val sessionId = connectSessionGen.incrementAndGet()
+            synchronized(gattLock) {
+                activeSessionId = sessionId
+                activeGatt = null
+            }
 
             serviceDiscoveryTriggered.set(false)
             _state.update {
@@ -811,30 +883,37 @@ class TripperBleManager(private val appContext: Context) {
             }
 
             val fromLiveScan = cachedDevices.containsKey(address.uppercase())
+            val osTag = if (osGattState == BluetoothProfile.STATE_CONNECTED) ", osGatt=CONNECTED" else ""
             appendDiagnostic(
                 "Attempt $attemptNumber/${BleConnectionSupport.MAX_CONNECT_ATTEMPTS} → $resolvedName " +
                     "($address, type=$deviceTypeLabel, ${strategy.modeLabel}/${strategy.transportLabel}, " +
-                    "handle=${if (fromLiveScan) "live" else "remote"}, $bondLabel)"
+                    "handle=${if (fromLiveScan) "live" else "remote"}, $bondLabel$osTag)"
             )
+
+            val sessionCallback = createGattCallback(sessionId)
 
             val gatt: BluetoothGatt? = withContext(Dispatchers.Main.immediate) {
                 try {
-                    // Use the battle-tested 4-arg connectGatt(context, autoConnect, callback, transport)
-                    // which avoids PHY_LE_1M_MASK bugs on several OEM Bluetooth stacks.
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val created = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         device.connectGatt(
                             appContext,
                             strategy.autoConnect,
-                            gattCallback,
+                            sessionCallback,
                             strategy.transport
                         )
                     } else {
                         device.connectGatt(
                             appContext,
                             strategy.autoConnect,
-                            gattCallback
+                            sessionCallback
                         )
                     }
+                    synchronized(gattLock) {
+                        if (activeSessionId == sessionId && created != null) {
+                            activeGatt = created
+                        }
+                    }
+                    created
                 } catch (_: SecurityException) {
                     _state.update {
                         it.copy(
@@ -853,6 +932,7 @@ class TripperBleManager(private val appContext: Context) {
                 if (_state.value.status != BleConnectionStatus.PERMISSION_REQUIRED) {
                     appendDiagnostic("connectGatt() returned null on attempt $attemptNumber", isError = true)
                     handleRetryOrFail(
+                        sessionId = sessionId,
                         statusCode = 133,
                         reason = "Bluetooth stack rejected connection (null GATT) — toggle Bluetooth and retry"
                     )
@@ -860,29 +940,178 @@ class TripperBleManager(private val appContext: Context) {
                 return@launch
             }
 
-            activeGatt = gatt
-
             if (!autoConnectOnIgnition && strategy.timeoutMs > 0L) {
                 startConnectionTimeout(
+                    sessionId = sessionId,
                     timeoutMs = strategy.timeoutMs,
-                    reason = if (deviceType == BluetoothDevice.DEVICE_TYPE_CLASSIC) {
-                        "Device looks like Classic Bluetooth audio, not BLE Tripper Pod. Select RE_DISP (BLE) instead."
-                    } else {
-                        "Connection timed out — ensure bike ignition is ON, close official Royal Enfield app, or tap Pair (PIN)."
-                    }
+                    reason = "Connection timed out — ensure bike ignition is ON, close official Royal Enfield app, or tap Pair (PIN)."
                 )
             }
         }
     }
 
-    private fun startConnectionTimeout(timeoutMs: Long, reason: String) {
+    /**
+     * Public-SDK Bluetooth Classic RFCOMM / Serial Port Profile (SPP) fallback for
+     * Classic or Dual-Mode Tripper / navigation displays when BLE GATT is unavailable.
+     * Uses only standard Android SDK APIs (zero hidden reflection, Play Protect compliant).
+     */
+    @SuppressLint("MissingPermission")
+    private fun attemptClassicSppConnect(
+        address: String,
+        fallbackName: String,
+        fallbackToBleOnFailure: Boolean
+    ) {
+        val adapter = bluetoothAdapter ?: return
+        val device = resolveBluetoothDevice(adapter, address) ?: return
+        val resolvedName = try {
+            device.name?.takeIf { it.isNotBlank() } ?: fallbackName
+        } catch (_: SecurityException) {
+            fallbackName
+        }
+        activeTargetName = resolvedName
+
+        connectJob?.cancel()
+        connectJob = scope.launch {
+            stopScanOnMain(updateState = false)
+            disconnectInternal(updateState = false, keepAutoReconnect = false)
+            delay(350L)
+
+            val sessionId = connectSessionGen.incrementAndGet()
+            synchronized(gattLock) {
+                activeSessionId = sessionId
+                activeGatt = null
+            }
+
+            val bondLabel = try { formatBondState(device.bondState) } catch (_: Exception) { "Unknown" }
+            _state.update {
+                it.copy(
+                    status = BleConnectionStatus.CONNECTING,
+                    connectedDeviceName = resolvedName,
+                    connectedDeviceAddress = address,
+                    bondStateLabel = bondLabel,
+                    statusMessage = "Connecting to $resolvedName via Classic Bluetooth SPP…"
+                )
+            }
+            appendDiagnostic("Attempting Bluetooth Classic SPP/RFCOMM socket → $resolvedName ($address, $bondLabel)")
+
+            val socket: BluetoothSocket? = try {
+                val secure = runCatching {
+                    val s = device.createRfcommSocketToServiceRecord(BleConnectionSupport.SPP_UUID)
+                    connectRfcommSocketWithTimeout(s, 10_000L)
+                }.getOrNull()
+
+                secure ?: runCatching {
+                    appendDiagnostic("Secure SPP refused — retrying Insecure RFCOMM SPP…")
+                    val s = device.createInsecureRfcommSocketToServiceRecord(BleConnectionSupport.SPP_UUID)
+                    connectRfcommSocketWithTimeout(s, 10_000L)
+                }.getOrNull()
+            } catch (e: Exception) {
+                appendDiagnostic("Classic SPP exception: ${e.localizedMessage}", isError = true)
+                null
+            }
+
+            if (activeSessionId != sessionId) {
+                runCatching { socket?.close() }
+                return@launch
+            }
+
+            if (socket != null && socket.isConnected) {
+                activeRfcommSocket = socket
+                activeRfcommOut = runCatching { socket.outputStream }.getOrNull()
+                appendDiagnostic("Connected via Bluetooth Classic SPP (00001101)!")
+                _state.update {
+                    it.copy(
+                        status = BleConnectionStatus.CONNECTED,
+                        activeServiceUuid = "RFCOMM-SPP",
+                        activeCharacteristicUuid = BleConnectionSupport.SPP_UUID.toString(),
+                        bondStateLabel = bondLabel,
+                        lastGattErrorCode = null,
+                        statusMessage = "Synced via Bluetooth SPP · $resolvedName"
+                    )
+                }
+                refreshBondedDevices()
+                startRfcommMonitor(socket, sessionId)
+            } else {
+                appendDiagnostic("Classic SPP socket could not connect", isError = true)
+                if (fallbackToBleOnFailure && !userManuallyDisconnected) {
+                    appendDiagnostic("Falling back from Classic SPP to BLE GATT LE strategy…")
+                    attemptGattConnect(
+                        address = address,
+                        fallbackName = resolvedName,
+                        autoConnectOnIgnition = false,
+                        attemptNumber = 1
+                    )
+                } else {
+                    _state.update {
+                        it.copy(
+                            status = BleConnectionStatus.ERROR,
+                            lastGattErrorCode = 133,
+                            statusMessage = "Could not link over BLE or Classic SPP. Force-close official Royal Enfield app, unpair stale RE_DISP in Bluetooth Settings, and tap Pair (PIN)."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun connectRfcommSocketWithTimeout(
+        socket: BluetoothSocket,
+        timeoutMs: Long
+    ): BluetoothSocket? {
+        val result = CompletableDeferred<Boolean>()
+        val worker = scope.launch(Dispatchers.IO) {
+            try {
+                socket.connect()
+                result.complete(true)
+            } catch (_: Exception) {
+                result.complete(false)
+            }
+        }
+        val connected = try {
+            withTimeoutOrNull(timeoutMs) { result.await() } == true
+        } finally {
+            if (!socket.isConnected) {
+                runCatching { socket.close() }
+                worker.cancel()
+            }
+        }
+        return if (connected && socket.isConnected) socket else {
+            runCatching { socket.close() }
+            null
+        }
+    }
+
+    private fun startRfcommMonitor(socket: BluetoothSocket, sessionId: Long) {
+        rfcommMonitorJob?.cancel()
+        rfcommMonitorJob = scope.launch {
+            try {
+                val input = socket.inputStream
+                val buf = ByteArray(128)
+                while (activeSessionId == sessionId && socket.isConnected) {
+                    val read = input.read(buf)
+                    if (read < 0) break
+                }
+            } catch (_: Exception) {
+            }
+            if (activeSessionId == sessionId && _state.value.isConnected) {
+                appendDiagnostic("Classic SPP link closed by remote device")
+                val shouldAutoReconnect = autoReconnectEnabled && savedAddress.isNotBlank() && !userManuallyDisconnected
+                disconnectInternal(updateState = true, keepAutoReconnect = shouldAutoReconnect)
+                if (shouldAutoReconnect) armAutoReconnectForIgnition()
+            }
+        }
+    }
+
+    private fun startConnectionTimeout(sessionId: Long, timeoutMs: Long, reason: String) {
         connectTimeoutJob?.cancel()
         connectTimeoutJob = scope.launch {
             delay(timeoutMs)
+            if (activeSessionId != sessionId) return@launch
             val cur = _state.value.status
             if (cur == BleConnectionStatus.CONNECTING || cur == BleConnectionStatus.DISCOVERING_SERVICES) {
                 appendDiagnostic("Timed out in $cur after ${timeoutMs / 1000}s (attempt $currentAttemptCount)", isError = true)
-                handleRetryOrFail(statusCode = 8, reason = reason)
+                handleRetryOrFail(sessionId = sessionId, statusCode = 8, reason = reason)
             }
         }
     }
@@ -942,6 +1171,8 @@ class TripperBleManager(private val appContext: Context) {
         connectTimeoutJob = null
         postConnectSetupJob?.cancel()
         postConnectSetupJob = null
+        rfcommMonitorJob?.cancel()
+        rfcommMonitorJob = null
         rssiPollJob?.cancel()
         rssiPollJob = null
         batteryPollJob?.cancel()
@@ -958,8 +1189,19 @@ class TripperBleManager(private val appContext: Context) {
         batteryCharacteristic = null
         telemetryNotifyCharacteristic = null
 
-        val gatt = activeGatt
-        activeGatt = null
+        val rfcomm = activeRfcommSocket
+        activeRfcommSocket = null
+        activeRfcommOut = null
+        if (rfcomm != null) {
+            runCatching { rfcomm.close() }
+        }
+
+        val gatt = synchronized(gattLock) {
+            activeSessionId = connectSessionGen.incrementAndGet()
+            val prev = activeGatt
+            activeGatt = null
+            prev
+        }
         if (gatt != null && hasBleScanPermissions()) {
             withContext(Dispatchers.Main.immediate) {
                 runCatching { gatt.disconnect() }
@@ -1121,13 +1363,26 @@ class TripperBleManager(private val appContext: Context) {
 
     @SuppressLint("MissingPermission")
     private fun writeFrame(payload: ByteArray, label: String): Boolean {
+        val rfcommOut = activeRfcommOut
+        val rfcommConnected = activeRfcommSocket?.isConnected == true
         val gatt = activeGatt
         val char = txCharacteristic
-        val canQueue = gatt != null && char != null && _state.value.isConnected && hasBleScanPermissions()
-        val queued = if (canQueue) {
-            writeChannel.trySend(QueuedGattWrite(gatt!!, char!!, payload)).isSuccess
-        } else {
-            false
+        val queued = when {
+            rfcommOut != null && rfcommConnected && _state.value.isConnected -> {
+                scope.launch {
+                    gattOpMutex.withLock {
+                        runCatching {
+                            rfcommOut.write(payload)
+                            rfcommOut.flush()
+                        }
+                    }
+                }
+                true
+            }
+            gatt != null && char != null && _state.value.isConnected && hasBleScanPermissions() -> {
+                writeChannel.trySend(QueuedGattWrite(gatt, char, payload)).isSuccess
+            }
+            else -> false
         }
 
         val now = System.currentTimeMillis()
@@ -1227,18 +1482,23 @@ class TripperBleManager(private val appContext: Context) {
      * cause embedded automotive BLE pods to reject or stall the initial handshake.
      */
     @SuppressLint("MissingPermission")
-    private fun scheduleServiceDiscovery(gatt: BluetoothGatt, delayMs: Long = POST_CONNECT_DISCOVERY_DELAY_MS) {
+    private fun scheduleServiceDiscovery(
+        gatt: BluetoothGatt,
+        sessionId: Long,
+        delayMs: Long = POST_CONNECT_DISCOVERY_DELAY_MS
+    ) {
         if (!serviceDiscoveryTriggered.compareAndSet(false, true)) return
         scope.launch {
             delay(delayMs)
-            if (activeGatt !== gatt) return@launch
+            if (!isCurrentSession(sessionId, gatt)) return@launch
 
             startConnectionTimeout(
+                sessionId = sessionId,
                 timeoutMs = SERVICE_DISCOVERY_TIMEOUT_MS,
                 reason = "Connected to Pod, but GATT service discovery timed out. Close official RE app or tap Pair (PIN)."
             )
 
-            val ok = withContext(Dispatchers.Main.immediate) {
+            var ok = withContext(Dispatchers.Main.immediate) {
                 try {
                     gatt.discoverServices()
                 } catch (e: Exception) {
@@ -1246,29 +1506,56 @@ class TripperBleManager(private val appContext: Context) {
                     false
                 }
             }
+            if (!ok && isCurrentSession(sessionId, gatt)) {
+                delay(500L)
+                ok = withContext(Dispatchers.Main.immediate) {
+                    runCatching { gatt.discoverServices() }.getOrDefault(false)
+                }
+            }
             if (ok) {
                 appendDiagnostic("Discovering Tripper Pod GATT services…")
             } else {
                 appendDiagnostic("discoverServices() returned false", isError = true)
-                handleRetryOrFail(133, "GATT service discovery could not start (GATT 133)")
+                handleRetryOrFail(sessionId, 133, "GATT service discovery could not start (GATT 133)")
             }
         }
     }
 
-    private fun handleRetryOrFail(statusCode: Int, reason: String) {
+    @SuppressLint("MissingPermission")
+    private fun handleRetryOrFail(sessionId: Long, statusCode: Int, reason: String) {
+        if (sessionId != activeSessionId) return
         val targetAddr = activeTargetAddress
+        val adapter = bluetoothAdapter
+        val device = if (adapter != null && targetAddr != null) resolveBluetoothDevice(adapter, targetAddr) else null
+        val isBonded = try { device?.bondState == BluetoothDevice.BOND_BONDED } catch (_: Exception) { false }
+        val deviceType = try { device?.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN } catch (_: Exception) {
+            BluetoothDevice.DEVICE_TYPE_UNKNOWN
+        }
+        val hasSppUuid = try {
+            device?.uuids?.any { it.uuid == BleConnectionSupport.SPP_UUID } == true
+        } catch (_: Exception) {
+            false
+        }
+        val isLikelyTripper = isLikelyTripperName(activeTargetName) ||
+            (targetAddr != null && targetAddr.equals(savedAddress, ignoreCase = true))
 
-        // If the Pod specifically rejected due to missing auth/encryption, initiate PIN pairing once!
+        // 1. If the Pod requires auth/encryption OR an unbonded Tripper Pod dropped the link,
+        //    initiate Android OS 6-digit PIN pairing automatically once per session!
         if (!userManuallyDisconnected &&
             targetAddr != null &&
-            !autoBondTriedThisSession &&
-            BleConnectionSupport.isBondingRequiredError(statusCode)
+            BleConnectionSupport.shouldAutoTriggerBond(
+                status = statusCode,
+                isBonded = isBonded,
+                isLikelyTripper = isLikelyTripper,
+                alreadyTriedBond = autoBondTriedThisSession
+            )
         ) {
-            appendDiagnostic("GATT $statusCode requires PIN pairing — initiating OS bond automatically")
+            appendDiagnostic("GATT $statusCode on ${if (isBonded) "bonded" else "unpaired"} Pod — initiating 6-digit PIN pairing")
             pairAndConnect(targetAddr, activeTargetName)
             return
         }
 
+        // 2. Escalate through BLE GATT connection strategies (Direct LE -> Auto-Sync LE -> Dual-Fallback AUTO)
         val canRetry = !userManuallyDisconnected &&
             !activeAutoConnectMode &&
             targetAddr != null &&
@@ -1303,6 +1590,29 @@ class TripperBleManager(private val appContext: Context) {
             return
         }
 
+        // 3. Final fallback: if Classic or Dual-Mode bonded Tripper Pod failed all BLE GATT attempts,
+        //    try public-SDK Bluetooth Classic RFCOMM / SPP socket once before reporting ERROR.
+        if (!userManuallyDisconnected &&
+            !activeAutoConnectMode &&
+            targetAddr != null &&
+            !classicSppTriedThisSession &&
+            BleConnectionSupport.shouldTryClassicSppFallback(
+                deviceType = deviceType,
+                isBonded = isBonded,
+                isLikelyTripper = isLikelyTripper,
+                hasSppUuid = hasSppUuid
+            )
+        ) {
+            classicSppTriedThisSession = true
+            appendDiagnostic("BLE GATT attempts exhausted (last=$statusCode) — trying Classic Bluetooth SPP fallback…")
+            attemptClassicSppConnect(
+                address = targetAddr,
+                fallbackName = activeTargetName,
+                fallbackToBleOnFailure = false
+            )
+            return
+        }
+
         scope.launch {
             disconnectInternal(updateState = false, keepAutoReconnect = false)
             _state.update {
@@ -1315,10 +1625,10 @@ class TripperBleManager(private val appContext: Context) {
         }
     }
 
-    private val gattCallback = object : BluetoothGattCallback() {
+    private fun createGattCallback(sessionId: Long): BluetoothGattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (activeGatt !== gatt) {
+            if (!isCurrentSession(sessionId, gatt)) {
                 mainHandler.post { runCatching { gatt.close() } }
                 return
             }
@@ -1346,7 +1656,7 @@ class TripperBleManager(private val appContext: Context) {
                             statusMessage = "Link established — discovering Tripper Pod services…"
                         )
                     }
-                    scheduleServiceDiscovery(gatt)
+                    scheduleServiceDiscovery(gatt, sessionId)
                 }
                 return
             }
@@ -1368,7 +1678,7 @@ class TripperBleManager(private val appContext: Context) {
                 } else {
                     detail
                 }
-                handleRetryOrFail(effectiveCode, effectiveDetail)
+                handleRetryOrFail(sessionId, effectiveCode, effectiveDetail)
                 return
             }
 
@@ -1382,7 +1692,7 @@ class TripperBleManager(private val appContext: Context) {
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            if (activeGatt !== gatt) return
+            if (!isCurrentSession(sessionId, gatt)) return
             pendingMtuOp?.complete(status)
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 appendDiagnostic("Negotiated BLE MTU = $mtu bytes")
@@ -1394,7 +1704,7 @@ class TripperBleManager(private val appContext: Context) {
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (activeGatt !== gatt) return
+            if (!isCurrentSession(sessionId, gatt)) return
             connectTimeoutJob?.cancel()
 
             if (BleConnectionSupport.isBondingRequiredError(status)) {
@@ -1415,7 +1725,7 @@ class TripperBleManager(private val appContext: Context) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 val detail = TripperProtocolEncoder.describeGattStatus(status)
                 appendDiagnostic("Service discovery failed: $detail", isError = true)
-                handleRetryOrFail(status, "GATT discovery failed: $detail")
+                handleRetryOrFail(sessionId, status, "GATT discovery failed: $detail")
                 return
             }
 
@@ -1440,7 +1750,7 @@ class TripperBleManager(private val appContext: Context) {
                     return
                 }
                 appendDiagnostic("Zero services returned — retrying with alternate BLE strategy", isError = true)
-                handleRetryOrFail(133, "Connected, but Pod returned 0 GATT services (close official RE app or unpair stale bond)")
+                handleRetryOrFail(sessionId, 133, "Connected, but Pod returned 0 GATT services (close official RE app or unpair stale bond)")
                 return
             }
 
@@ -1479,6 +1789,7 @@ class TripperBleManager(private val appContext: Context) {
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (!isCurrentSession(sessionId, gatt)) return
             pendingDescriptorOp?.complete(status)
         }
 
@@ -1488,6 +1799,7 @@ class TripperBleManager(private val appContext: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (!isCurrentSession(sessionId, gatt)) return
             pendingWriteOp?.complete(status)
             if (BleConnectionSupport.isBondingRequiredError(status)) {
                 appendDiagnostic("Write requires PIN bond (status $status) — triggering OS pairing", isError = true)
@@ -1501,6 +1813,7 @@ class TripperBleManager(private val appContext: Context) {
             value: ByteArray,
             status: Int
         ) {
+            if (!isCurrentSession(sessionId, gatt)) return
             pendingReadOp?.complete(status)
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 handleIncomingCharacteristicBytes(characteristic.uuid, value)
@@ -1514,6 +1827,7 @@ class TripperBleManager(private val appContext: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (!isCurrentSession(sessionId, gatt)) return
             pendingReadOp?.complete(status)
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && status == BluetoothGatt.GATT_SUCCESS) {
                 characteristic.value?.let { handleIncomingCharacteristicBytes(characteristic.uuid, it) }
@@ -1525,6 +1839,7 @@ class TripperBleManager(private val appContext: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
+            if (!isCurrentSession(sessionId, gatt)) return
             handleIncomingCharacteristicBytes(characteristic.uuid, value)
         }
 
@@ -1534,12 +1849,14 @@ class TripperBleManager(private val appContext: Context) {
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
+            if (!isCurrentSession(sessionId, gatt)) return
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 characteristic.value?.let { handleIncomingCharacteristicBytes(characteristic.uuid, it) }
             }
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+            if (!isCurrentSession(sessionId, gatt)) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 _state.update { it.copy(rssiDbm = rssi) }
             }
@@ -1802,8 +2119,12 @@ class TripperBleManager(private val appContext: Context) {
         connectTimeoutJob?.cancel()
         bondWatchdogJob?.cancel()
         postConnectSetupJob?.cancel()
+        rfcommMonitorJob?.cancel()
         writePumpJob?.cancel()
         writeChannel.close()
+        runCatching { activeRfcommSocket?.close() }
+        activeRfcommSocket = null
+        activeRfcommOut = null
         try {
             appContext.unregisterReceiver(btStateReceiver)
         } catch (_: Exception) {
@@ -1811,10 +2132,15 @@ class TripperBleManager(private val appContext: Context) {
         if (hasBleScanPermissions()) {
             mainHandler.post {
                 runCatching { bluetoothAdapter?.bluetoothLeScanner?.stopScan(leScanCallback) }
-                activeGatt?.let { gatt ->
+                val gatt = synchronized(gattLock) {
+                    activeSessionId = connectSessionGen.incrementAndGet()
+                    val prev = activeGatt
                     activeGatt = null
-                    runCatching { gatt.disconnect() }
-                    runCatching { gatt.close() }
+                    prev
+                }
+                gatt?.let {
+                    runCatching { it.disconnect() }
+                    runCatching { it.close() }
                 }
             }
         }

@@ -628,7 +628,7 @@ fun TripperSyncApp(
                                     onRequestNotificationPermission = { requestNotificationPermission() },
                                     onOpenAppSettings = viewModel::openAppDetailsSettings,
                                     onStartScan = {
-                                        if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
+                                        if (viewModel.hasBlePermissions() && viewModel.isBluetoothEnabled()) {
                                             viewModel.startPodScan()
                                         } else {
                                             pendingScanAfterPermissions = true
@@ -637,23 +637,24 @@ fun TripperSyncApp(
                                     },
                                     onStopScan = viewModel::stopPodScan,
                                     onConnectDevice = { address, name ->
-                                        if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
+                                        if (viewModel.hasBlePermissions() && viewModel.isBluetoothEnabled()) {
                                             viewModel.connectToPod(address, name)
                                         } else {
                                             showPermissionSheet = true
                                         }
                                     },
                                     onPairAndConnectDevice = { address, name ->
-                                        if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
+                                        if (viewModel.hasBlePermissions() && viewModel.isBluetoothEnabled()) {
                                             viewModel.pairAndConnectPod(address, name)
                                         } else {
                                             showPermissionSheet = true
                                         }
                                     },
                                     onOpenBluetoothSettings = viewModel::openBluetoothSettings,
+                                    onCopyBleDiagnostics = viewModel::copyBleDiagnosticsToClipboard,
                                     onSelectGattCharacteristic = viewModel::selectDiscoveredGattCharacteristic,
                                     onReconnectSavedPod = {
-                                        if (viewModel.hasBlePermissions() && permissionState.isBluetoothEnabled) {
+                                        if (viewModel.hasBlePermissions() && viewModel.isBluetoothEnabled()) {
                                             viewModel.reconnectSavedPod()
                                         } else {
                                             showPermissionSheet = true

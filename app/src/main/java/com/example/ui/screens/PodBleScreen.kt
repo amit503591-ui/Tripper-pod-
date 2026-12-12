@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -111,6 +112,7 @@ fun PodBleScreen(
     onConnectDevice: (String, String) -> Unit,
     onPairAndConnectDevice: (String, String) -> Unit,
     onOpenBluetoothSettings: () -> Unit,
+    onCopyBleDiagnostics: () -> Unit,
     onSelectGattCharacteristic: (String, String) -> Unit,
     onReconnectSavedPod: () -> Unit,
     onArmAutoReconnect: () -> Unit,
@@ -187,6 +189,7 @@ fun PodBleScreen(
                     onRetryTarget = { addr, name -> onConnectDevice(addr, name) },
                     onPairTarget = { addr, name -> onPairAndConnectDevice(addr, name) },
                     onOpenBluetoothSettings = onOpenBluetoothSettings,
+                    onCopyDiagnostics = onCopyBleDiagnostics,
                     onArmAutoReconnect = onArmAutoReconnect,
                     onDisconnect = onDisconnect,
                     onForgetSaved = onForgetSavedPod,
@@ -452,6 +455,7 @@ fun PodBleScreen(
                         BleDiagnosticsSection(
                             bleState = bleState,
                             onOpenBluetoothSettings = onOpenBluetoothSettings,
+                            onCopyDiagnostics = onCopyBleDiagnostics,
                             onSelectCharacteristic = onSelectGattCharacteristic
                         )
 
@@ -529,6 +533,7 @@ private fun PodHeroCard(
     onRetryTarget: (String, String) -> Unit,
     onPairTarget: (String, String) -> Unit,
     onOpenBluetoothSettings: () -> Unit,
+    onCopyDiagnostics: () -> Unit,
     onArmAutoReconnect: () -> Unit,
     onDisconnect: () -> Unit,
     onForgetSaved: () -> Unit,
@@ -642,6 +647,71 @@ private fun PodHeroCard(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.height(48.dp).testTag("hero_bt_settings_button")
                         ) { Text("BT", fontSize = 12.sp) }
+                    }
+                }
+            }
+
+            // Always-visible live connection trace while linking or on error
+            if ((bleState.isConnectingOrSyncing || bleState.status == BleConnectionStatus.ERROR) &&
+                bleState.diagnosticLogs.isNotEmpty()
+            ) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "LIVE CONNECTION TRACE",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.sp,
+                                    letterSpacing = 0.8.sp,
+                                    color = if (bleState.status == BleConnectionStatus.ERROR) SignalCrimson else CopperAmber
+                                )
+                                bleState.lastGattErrorCode?.let { code ->
+                                    Text(
+                                        text = "GATT $code",
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SignalCrimson
+                                    )
+                                }
+                            }
+                            TextButton(
+                                onClick = onCopyDiagnostics,
+                                modifier = Modifier.testTag("hero_copy_ble_log_button")
+                            ) {
+                                Icon(
+                                    Icons.Filled.ContentCopy,
+                                    contentDescription = "Copy BLE Diagnostic Log",
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Copy Log", fontSize = 11.sp)
+                            }
+                        }
+                        val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+                        bleState.diagnosticLogs.take(4).forEach { log ->
+                            Text(
+                                text = "${fmt.format(Date(log.timestampMs))} ${log.message}",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                lineHeight = 14.sp,
+                                color = if (log.isError) SignalCrimson else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 1.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -886,27 +956,41 @@ private fun ScannedDeviceRow(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (!device.isBonded && !isCurrentlyConnected && !isCurrentlyConnecting) {
+                val prioritizePair = !device.isBonded && device.isLikelyTripper && !isCurrentlyConnected && !isCurrentlyConnecting
+                if (prioritizePair) {
                     OutlinedButton(
+                        onClick = onConnect,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.height(48.dp)
+                    ) { Text("Link", fontSize = 12.sp) }
+                    Button(
                         onClick = onPairAndConnect,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.height(48.dp)
-                    ) { Text("Pair", fontSize = 12.sp) }
-                }
-                Button(
-                    onClick = onConnect,
-                    enabled = !isCurrentlyConnected && !isCurrentlyConnecting,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    Text(
-                        text = when {
-                            isCurrentlyConnected -> "Synced"
-                            isCurrentlyConnecting -> "Linking…"
-                            else -> "Connect"
-                        },
-                        fontSize = 12.sp
-                    )
+                    ) { Text("Pair PIN", fontSize = 12.sp) }
+                } else {
+                    if (!device.isBonded && !isCurrentlyConnected && !isCurrentlyConnecting) {
+                        OutlinedButton(
+                            onClick = onPairAndConnect,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) { Text("Pair", fontSize = 12.sp) }
+                    }
+                    Button(
+                        onClick = onConnect,
+                        enabled = !isCurrentlyConnected && !isCurrentlyConnecting,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                isCurrentlyConnected -> "Synced"
+                                isCurrentlyConnecting -> "Linking…"
+                                else -> "Connect"
+                            },
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
         }

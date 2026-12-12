@@ -344,7 +344,8 @@ class ExampleUnitTest {
             deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_DUAL,
             autoConnectOnIgnition = false
         )
-        assertEquals(android.bluetooth.BluetoothDevice.TRANSPORT_AUTO, dualAttempt1.transport)
+        // Always force TRANSPORT_LE on Attempt 1 even for Dual-Mode pods to avoid Android BR/EDR GATT 133 bug
+        assertEquals(android.bluetooth.BluetoothDevice.TRANSPORT_LE, dualAttempt1.transport)
 
         val ignitionWait = com.example.data.ble.BleConnectionSupport.chooseConnectStrategy(
             attemptNumber = 1,
@@ -360,6 +361,74 @@ class ExampleUnitTest {
         assertTrue(com.example.data.ble.BleConnectionSupport.isBondingRequiredError(15))
         assertTrue(com.example.data.ble.BleConnectionSupport.isBondingRequiredError(137))
         assertFalse(com.example.data.ble.BleConnectionSupport.isBondingRequiredError(133))
+
+        // Unbonded RE_DISP auto-PIN escalation checks
+        assertTrue(
+            com.example.data.ble.BleConnectionSupport.shouldAutoTriggerBond(
+                status = 19,
+                isBonded = false,
+                isLikelyTripper = true,
+                alreadyTriedBond = false
+            )
+        )
+        assertFalse(
+            com.example.data.ble.BleConnectionSupport.shouldAutoTriggerBond(
+                status = 19,
+                isBonded = true,
+                isLikelyTripper = true,
+                alreadyTriedBond = false
+            )
+        )
+        assertFalse(
+            com.example.data.ble.BleConnectionSupport.shouldAutoTriggerBond(
+                status = 5,
+                isBonded = false,
+                isLikelyTripper = true,
+                alreadyTriedBond = true
+            )
+        )
+
+        // Classic SPP fallback checks
+        assertTrue(
+            com.example.data.ble.BleConnectionSupport.shouldTryClassicSppFallback(
+                deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC,
+                isBonded = true,
+                isLikelyTripper = false,
+                hasSppUuid = false
+            )
+        )
+        assertTrue(
+            com.example.data.ble.BleConnectionSupport.shouldTryClassicSppFallback(
+                deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_DUAL,
+                isBonded = true,
+                isLikelyTripper = true,
+                hasSppUuid = false
+            )
+        )
+        assertFalse(
+            com.example.data.ble.BleConnectionSupport.shouldTryClassicSppFallback(
+                deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE,
+                isBonded = false,
+                isLikelyTripper = true,
+                hasSppUuid = false
+            )
+        )
+
+        val report = com.example.data.ble.BleConnectionSupport.buildDiagnosticReport(
+            com.example.domain.model.BleConnectionState(
+                status = com.example.domain.model.BleConnectionStatus.ERROR,
+                connectedDeviceName = "RE_DISP",
+                connectedDeviceAddress = "AA:BB:CC:DD:EE:FF",
+                lastGattErrorCode = 133,
+                diagnosticLogs = listOf(
+                    com.example.domain.model.BleDiagnosticEvent(message = "GATT state=0 status=133", isError = true)
+                )
+            )
+        )
+        assertTrue(report.contains("RE_DISP"))
+        assertTrue(report.contains("Last GATT Error: 133"))
+        assertTrue(report.contains("[ERR] GATT state=0 status=133"))
+
         assertEquals("BLE", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE))
         assertEquals("Dual", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_DUAL))
         assertEquals("Classic", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC))

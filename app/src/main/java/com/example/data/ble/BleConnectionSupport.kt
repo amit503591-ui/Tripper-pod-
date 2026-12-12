@@ -1,10 +1,17 @@
 package com.example.data.ble
 
 import android.bluetooth.BluetoothDevice
+import android.os.Build
+import com.example.domain.model.BleConnectionState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 
 /**
- * Pure, unit-testable BLE connection strategy & classification helpers for
- * Royal Enfield Tripper Pod (RE_DISP) and compatible BLE navigation pods.
+ * Pure, unit-testable BLE & Classic SPP connection strategy, bonding escalation,
+ * and diagnostic report helpers for Royal Enfield Tripper Pod (RE_DISP) and
+ * compatible motorcycle navigation displays.
  */
 data class BleConnectStrategy(
     val attemptNumber: Int,
@@ -19,6 +26,9 @@ data class BleConnectStrategy(
 object BleConnectionSupport {
 
     const val MAX_CONNECT_ATTEMPTS = 3
+
+    /** Standard Bluetooth Classic Serial Port Profile (SPP / RFCOMM) UUID. */
+    val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
 
     private val RETRYABLE_GATT_ERRORS = setOf(
         8,    // GATT_CONN_TIMEOUT
@@ -35,6 +45,16 @@ object BleConnectionSupport {
         5,    // GATT_INSUFFICIENT_AUTHENTICATION
         15,   // GATT_INSUFFICIENT_ENCRYPTION
         137   // GATT_AUTH_FAIL
+    )
+
+    /**
+     * Error codes an unbonded Royal Enfield Tripper Pod (RE_DISP) commonly returns
+     * when a phone attempts a raw GATT link before completing the 6-digit PIN SMP bond.
+     */
+    private val UNBONDED_TRIPPER_BOND_HINT_ERRORS = setOf(
+        19,   // Pod terminated peer link awaiting PIN pairing
+        22,   // Local host terminated during unbonded handshake
+        133   // Generic stack error on unbonded SMP-gated peripheral
     )
 
     private val TRIPPER_NAME_HINTS = listOf(
@@ -54,6 +74,39 @@ object BleConnectionSupport {
 
     fun isBondingRequiredError(status: Int): Boolean = status in BONDING_REQUIRED_GATT_ERRORS
 
+    /**
+     * Determines whether the manager should automatically invoke Android OS PIN pairing
+     * (`createBond()`) after a GATT rejection.
+     */
+    fun shouldAutoTriggerBond(
+        status: Int,
+        isBonded: Boolean,
+        isLikelyTripper: Boolean,
+        alreadyTriedBond: Boolean
+    ): Boolean {
+        if (alreadyTriedBond) return false
+        if (isBondingRequiredError(status)) return true
+        return !isBonded && isLikelyTripper && status in UNBONDED_TRIPPER_BOND_HINT_ERRORS
+    }
+
+    /**
+     * Determines whether a Classic Bluetooth RFCOMM/SPP fallback socket should be attempted
+     * (strictly using public Android SDK `createRfcommSocketToServiceRecord` — zero reflection).
+     */
+    fun shouldTryClassicSppFallback(
+        deviceType: Int,
+        isBonded: Boolean,
+        isLikelyTripper: Boolean,
+        hasSppUuid: Boolean
+    ): Boolean {
+        if (hasSppUuid) return true
+        if (deviceType == BluetoothDevice.DEVICE_TYPE_CLASSIC) return true
+        return isBonded && isLikelyTripper && (
+            deviceType == BluetoothDevice.DEVICE_TYPE_DUAL ||
+                deviceType == BluetoothDevice.DEVICE_TYPE_UNKNOWN
+            )
+    }
+
     fun formatBondState(bondState: Int): String = when (bondState) {
         BluetoothDevice.BOND_BONDED -> "Paired (Bonded)"
         BluetoothDevice.BOND_BONDING -> "Pairing (PIN)…"
@@ -64,36 +117,30 @@ object BleConnectionSupport {
         BluetoothDevice.DEVICE_TYPE_LE -> "BLE"
         BluetoothDevice.DEVICE_TYPE_DUAL -> "Dual"
         BluetoothDevice.DEVICE_TYPE_CLASSIC -> "Classic"
-        else -> "BLE"
+        else -> "Unknown"
     }
 
     /**
      * Escalating 3-attempt Android BLE GATT connection strategy:
-     *  - Ignition auto-wait: autoConnect=true with TRANSPORT_LE (or AUTO for Dual-mode)
-     *  - Attempt 1 (manual): Direct connect (autoConnect=false) with LE/AUTO transport
+     *  - Ignition auto-wait: autoConnect=true with TRANSPORT_LE
+     *  - Attempt 1 (manual): Direct connect (autoConnect=false, TRANSPORT_LE) — explicitly forces
+     *    LE transport even on Dual-Mode Bluetooth 4.2 pods so Android never misroutes GATT over BR/EDR.
      *  - Attempt 2 (manual): Controller-synced connect (autoConnect=true, TRANSPORT_LE) —
-     *    lets Android wait for the Pod's next advertising window and bypasses GATT 133/62/8
-     *  - Attempt 3 (manual): Fallback direct connect with TRANSPORT_AUTO for Dual-mode stacks
+     *    lets Android wait for the Pod's next advertising packet and bypasses GATT 133/62/8.
+     *  - Attempt 3 (manual): Fallback direct connect with TRANSPORT_AUTO for OEM stacks that
+     *    require stack-selected transport negotiation.
      */
     fun chooseConnectStrategy(
         attemptNumber: Int,
         deviceType: Int,
         autoConnectOnIgnition: Boolean
     ): BleConnectStrategy {
-        val preferAutoTransport = deviceType == BluetoothDevice.DEVICE_TYPE_DUAL ||
-            deviceType == BluetoothDevice.DEVICE_TYPE_CLASSIC
-
         if (autoConnectOnIgnition) {
-            val transport = if (preferAutoTransport) {
-                BluetoothDevice.TRANSPORT_AUTO
-            } else {
-                BluetoothDevice.TRANSPORT_LE
-            }
             return BleConnectStrategy(
                 attemptNumber = 1,
                 autoConnect = true,
-                transport = transport,
-                transportLabel = if (transport == BluetoothDevice.TRANSPORT_LE) "LE" else "AUTO",
+                transport = BluetoothDevice.TRANSPORT_LE,
+                transportLabel = "LE",
                 modeLabel = "Auto-Wait",
                 settleDelayMs = 450L,
                 timeoutMs = 0L
@@ -101,22 +148,15 @@ object BleConnectionSupport {
         }
 
         return when (attemptNumber) {
-            1 -> {
-                val transport = if (preferAutoTransport) {
-                    BluetoothDevice.TRANSPORT_AUTO
-                } else {
-                    BluetoothDevice.TRANSPORT_LE
-                }
-                BleConnectStrategy(
-                    attemptNumber = 1,
-                    autoConnect = false,
-                    transport = transport,
-                    transportLabel = if (transport == BluetoothDevice.TRANSPORT_LE) "LE" else "AUTO",
-                    modeLabel = "Direct",
-                    settleDelayMs = 500L,
-                    timeoutMs = 12_000L
-                )
-            }
+            1 -> BleConnectStrategy(
+                attemptNumber = 1,
+                autoConnect = false,
+                transport = BluetoothDevice.TRANSPORT_LE,
+                transportLabel = "LE",
+                modeLabel = "Direct",
+                settleDelayMs = 450L,
+                timeoutMs = 12_000L
+            )
             2 -> BleConnectStrategy(
                 attemptNumber = 2,
                 autoConnect = true,
@@ -132,9 +172,30 @@ object BleConnectionSupport {
                 transport = BluetoothDevice.TRANSPORT_AUTO,
                 transportLabel = "AUTO",
                 modeLabel = "Dual-Fallback",
-                settleDelayMs = 900L,
+                settleDelayMs = 850L,
                 timeoutMs = 14_000L
             )
+        }
+    }
+
+    /**
+     * Formats a concise, privacy-safe plain-text diagnostic report for copying to clipboard.
+     */
+    fun buildDiagnosticReport(bleState: BleConnectionState): String {
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+        return buildString {
+            appendLine("=== Tripper Sync BLE Diagnostic Report ===")
+            appendLine("Android API: ${Build.VERSION.SDK_INT} (${Build.MANUFACTURER} ${Build.MODEL})")
+            appendLine("Status: ${bleState.status} | Attempt: ${bleState.connectionAttempt}")
+            appendLine("Target: ${bleState.connectedDeviceName ?: "None"} (${bleState.connectedDeviceAddress ?: "-"})")
+            appendLine("Bond: ${bleState.bondStateLabel} | MTU: ${bleState.negotiatedMtu} | Last GATT Error: ${bleState.lastGattErrorCode ?: "None"}")
+            appendLine("Active TX: svc=${bleState.activeServiceUuid ?: "-"} char=${bleState.activeCharacteristicUuid ?: "-"}")
+            appendLine("Message: ${bleState.statusMessage}")
+            appendLine("--- Handshake Log (${bleState.diagnosticLogs.size}) ---")
+            bleState.diagnosticLogs.asReversed().forEach { ev ->
+                val tag = if (ev.isError) "ERR" else "INF"
+                appendLine("${fmt.format(Date(ev.timestampMs))} [$tag] ${ev.message}")
+            }
         }
     }
 }

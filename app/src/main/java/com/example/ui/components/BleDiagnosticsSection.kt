@@ -2,7 +2,6 @@ package com.example.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.SettingsBluetooth
 import androidx.compose.material3.HorizontalDivider
@@ -26,10 +26,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,37 +48,34 @@ import java.util.Locale
 
 /**
  * Interactive BLE Connection Diagnostics, Troubleshooting & GATT Characteristic Inspector card.
- * Helps riders diagnose GATT 133 / PIN bonding / Royal Enfield app exclusivity conflicts
- * and pick the exact writable vendor characteristic exposed by their Tripper Pod hardware.
+ * Shown directly inside the Troubleshooter panel (no nested double-collapse) with one-tap
+ * Copy Log and Android Bluetooth Settings shortcuts.
  */
 @Composable
 fun BleDiagnosticsSection(
     bleState: BleConnectionState,
     onOpenBluetoothSettings: () -> Unit,
+    onCopyDiagnostics: () -> Unit,
     onSelectCharacteristic: (serviceUuid: String, characteristicUuid: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val hasError = bleState.status == BleConnectionStatus.ERROR
-    var expanded by remember(hasError) { mutableStateOf(hasError) }
 
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(16.dp),
         modifier = modifier
             .fillMaxWidth()
             .border(
                 width = 1.dp,
                 color = if (hasError) SignalCrimson.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant,
-                shape = RoundedCornerShape(18.dp)
+                shape = RoundedCornerShape(16.dp)
             )
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(16.dp))
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .testTag("ble_diagnostics_toggle"),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -95,7 +89,7 @@ fun BleDiagnosticsSection(
                     Spacer(modifier = Modifier.width(8.dp))
                     Column {
                         Text(
-                            text = "Tripper Connection Troubleshooter & GATT",
+                            text = "Tripper Connection Troubleshooter",
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
@@ -105,89 +99,97 @@ fun BleDiagnosticsSection(
                         )
                     }
                 }
-                Text(
-                    text = if (expanded) "HIDE" else "HELP",
-                    fontFamily = JetBrainsMonoFamily,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
             }
 
-            if (expanded) {
-                Spacer(modifier = Modifier.height(10.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(10.dp))
 
-                Text(
-                    text = "ROYAL ENFIELD TRIPPER POD CHECKLIST",
-                    fontFamily = JetBrainsMonoFamily,
-                    fontSize = 10.sp,
-                    letterSpacing = 1.sp,
-                    color = CopperAmber
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                ChecklistTip("1. Turn motorcycle ignition ON so the Tripper Pod screen is awake (advertises as RE_DISP).")
-                ChecklistTip("2. Force-close the official Royal Enfield app — BLE pods accept only 1 active phone connection at a time.")
-                ChecklistTip("3. If connecting for the first time, tap Pair (PIN) and enter the 6-digit PIN shown on the Pod screen.")
-                ChecklistTip("4. If stuck on GATT 133 / Timeout, tap Bluetooth Settings below → Forget/Unpair RE_DISP → toggle Bluetooth OFF/ON → retry.")
+            Text(
+                text = "ROYAL ENFIELD TRIPPER POD CHECKLIST",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                letterSpacing = 1.sp,
+                color = CopperAmber
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            ChecklistTip("1. Turn motorcycle ignition ON so the Tripper Pod screen is awake (advertises as RE_DISP).")
+            ChecklistTip("2. Force-close the official Royal Enfield app — Tripper Pods accept only 1 active phone connection.")
+            ChecklistTip("3. First-time setup: tap Pair PIN and enter the 6-digit PIN shown on the Pod screen within 2 minutes of ignition ON.")
+            ChecklistTip("4. If stuck on GATT 133 / Timeout, tap Bluetooth Settings → Forget/Unpair RE_DISP → toggle Bluetooth OFF/ON → retry.")
 
-                Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedButton(
                     onClick = onOpenBluetoothSettings,
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .weight(1f)
                         .height(48.dp)
                         .testTag("open_bluetooth_settings_button")
                 ) {
-                    Icon(Icons.Filled.SettingsBluetooth, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Open Android Bluetooth Settings")
+                    Icon(Icons.Filled.SettingsBluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("BT Settings", fontSize = 12.sp)
                 }
+                OutlinedButton(
+                    onClick = onCopyDiagnostics,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("copy_ble_diagnostics_button")
+                ) {
+                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copy Log", fontSize = 12.sp)
+                }
+            }
 
-                // Discovered GATT Characteristics Inspector
-                if (bleState.discoveredCharacteristics.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(14.dp))
+            // Discovered GATT Characteristics Inspector
+            if (bleState.discoveredCharacteristics.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "DISCOVERED GATT CHARACTERISTICS (${bleState.discoveredCharacteristics.size})",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    letterSpacing = 1.sp,
+                    color = PodMint
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+
+                bleState.discoveredCharacteristics.forEach { item ->
+                    GattCharacteristicRow(
+                        item = item,
+                        isActiveTx = bleState.activeCharacteristicUuid.equals(item.characteristicUuid, ignoreCase = true) &&
+                            bleState.activeServiceUuid.equals(item.serviceUuid, ignoreCase = true),
+                        onSelect = { onSelectCharacteristic(item.serviceUuid, item.characteristicUuid) }
+                    )
+                }
+            }
+
+            // Full BLE Handshake Diagnostic Log
+            if (bleState.diagnosticLogs.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "CONNECTION HANDSHAKE LOG (${bleState.diagnosticLogs.size})",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    letterSpacing = 1.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+                bleState.diagnosticLogs.take(15).forEach { log ->
                     Text(
-                        text = "DISCOVERED GATT CHARACTERISTICS (${bleState.discoveredCharacteristics.size})",
+                        text = "${fmt.format(Date(log.timestampMs))}  ${log.message}",
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 10.sp,
-                        letterSpacing = 1.sp,
-                        color = PodMint
+                        lineHeight = 14.sp,
+                        color = if (log.isError) SignalCrimson else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 2.dp)
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    bleState.discoveredCharacteristics.forEach { item ->
-                        GattCharacteristicRow(
-                            item = item,
-                            isActiveTx = bleState.activeCharacteristicUuid.equals(item.characteristicUuid, ignoreCase = true) &&
-                                bleState.activeServiceUuid.equals(item.serviceUuid, ignoreCase = true),
-                            onSelect = { onSelectCharacteristic(item.serviceUuid, item.characteristicUuid) }
-                        )
-                    }
-                }
-
-                // Live BLE Handshake Diagnostic Log
-                if (bleState.diagnosticLogs.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                        text = "CONNECTION HANDSHAKE LOG",
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 10.sp,
-                        letterSpacing = 1.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
-                    bleState.diagnosticLogs.take(10).forEach { log ->
-                        Text(
-                            text = "${fmt.format(Date(log.timestampMs))}  ${log.message}",
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 10.sp,
-                            color = if (log.isError) SignalCrimson else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = 2.dp)
-                        )
-                    }
                 }
             }
         }
@@ -224,7 +226,7 @@ private fun GattCharacteristicRow(
             .clip(RoundedCornerShape(10.dp))
             .background(
                 if (isActiveTx) PodMint.copy(alpha = 0.12f)
-                else MaterialTheme.colorScheme.surfaceContainerLow
+                else MaterialTheme.colorScheme.surfaceContainer
             )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
