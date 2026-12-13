@@ -1,18 +1,26 @@
-name: Android Signed Release Publish
+name: Auto Build & Publish Signed Release
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Version tag for GitHub Release (e.g. v1.1.0; leave blank to auto-generate)"
+        description: "Custom release tag (e.g. v1.2.0). Leave blank to auto-version (v1.0.<run>)"
         required: false
         type: string
         default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        type: boolean
+        default: false
       publish_release:
-        description: "Publish a GitHub Release with signed Release APK, Play Store AAB & SHA256SUMS.txt"
+        description: "Publish signed APK & AAB to GitHub Releases"
         required: false
         type: boolean
         default: true
@@ -20,55 +28,82 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
 
 jobs:
-  release:
-    name: Build, Audit & Publish Signed Release APK + AAB
+  build-and-publish-release:
+    name: Test, Audit, Sign & Publish GitHub Release
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Resolve version label
+      - name: Resolve release version, tag & in-app update metadata
         id: version
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
+          IS_PRERELEASE="false"
+          SHOULD_PUBLISH="true"
+
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_type }}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
-            SHOULD_PUBLISH="true"
-          else
+            if [[ "${TAG}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            fi
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             RAW_TAG="${{ inputs.release_tag }}"
             if [ -n "${RAW_TAG}" ]; then
               TAG="${RAW_TAG}"
             else
               TAG="v1.0.${GITHUB_RUN_NUMBER}"
             fi
+            IS_PRERELEASE="${{ inputs.prerelease }}"
             SHOULD_PUBLISH="${{ inputs.publish_release }}"
+          else
+            # Automatic release on push to main / master
+            TAG="v1.0.${GITHUB_RUN_NUMBER}"
           fi
+
+          # Ensure tag always starts with 'v'
+          if [[ "${TAG}" != v* && "${TAG}" != V* ]]; then
+            TAG="v${TAG}"
+          fi
+
           VERSION_NAME="${TAG#v}"
           VERSION_NAME="${VERSION_NAME#V}"
+
+          # Compute strictly monotonic Android versionCode from SemVer or run_number
           if [[ "${VERSION_NAME}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
             MAJOR="${BASH_REMATCH[1]}"
             MINOR="${BASH_REMATCH[2]}"
             PATCH="${BASH_REMATCH[3]}"
             VERSION_CODE=$((10#${MAJOR} * 10000 + 10#${MINOR} * 100 + 10#${PATCH}))
           else
-            VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+            VERSION_CODE=$((10000 + GITHUB_RUN_NUMBER))
           fi
           if [ "${VERSION_CODE}" -lt 2 ]; then
-            VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+            VERSION_CODE=$((10000 + GITHUB_RUN_NUMBER))
           fi
+
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
           echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
           echo "publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
           echo "APP_VERSION_NAME=${VERSION_NAME}" >> "${GITHUB_ENV}"
           echo "APP_VERSION_CODE=${VERSION_CODE}" >> "${GITHUB_ENV}"
           echo "GITHUB_UPDATE_REPO=${GITHUB_REPOSITORY}" >> "${GITHUB_ENV}"
-          echo "Resolved release ${TAG} -> versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, repo=${GITHUB_REPOSITORY}"
+
+          echo "Resolved release: tag=${TAG}, versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, prerelease=${IS_PRERELEASE}, repo=${GITHUB_REPOSITORY}"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -79,7 +114,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Accept Android SDK licenses & install Android 36.1
+      - name: Accept Android SDK licenses & install Android 36.1 build tools
         shell: bash
         run: |
           set +o pipefail
@@ -115,11 +150,16 @@ jobs:
 
           if [ -n "${SECRET_KEYSTORE_BASE64}" ] && [ -n "${SECRET_STORE_PASSWORD}" ] && [ -n "${SECRET_KEY_PASSWORD}" ]; then
             printf '%s' "${SECRET_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"
+            # Validate keystore & required 'upload' alias before invoking Gradle
+            if ! keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${SECRET_STORE_PASSWORD}" -alias upload >/dev/null 2>&1; then
+              echo "::error::Invalid KEYSTORE_BASE64 / STORE_PASSWORD or missing alias 'upload'. Ensure your keystore contains key alias 'upload'."
+              exit 1
+            fi
             echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
             echo "STORE_PASSWORD=${SECRET_STORE_PASSWORD}" >> "${GITHUB_ENV}"
             echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}" >> "${GITHUB_ENV}"
             echo "mode=production" >> "${GITHUB_OUTPUT}"
-            echo "Configured production release signing keystore from GitHub Secrets."
+            echo "Configured production release signing keystore from GitHub Secrets (alias=upload)."
           else
             EPHEMERAL_PASS="$(openssl rand -hex 16)"
             echo "::add-mask::${EPHEMERAL_PASS}"
@@ -137,7 +177,7 @@ jobs:
             echo "STORE_PASSWORD=${EPHEMERAL_PASS}" >> "${GITHUB_ENV}"
             echo "KEY_PASSWORD=${EPHEMERAL_PASS}" >> "${GITHUB_ENV}"
             echo "mode=ephemeral" >> "${GITHUB_OUTPUT}"
-            echo "::warning::Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Generated an ephemeral release keystore for this release. Add those 3 secrets for consistent updates & Google Play uploads."
+            echo "::warning::Signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Signed with a temporary release key. Add those 3 repository secrets for consistent in-place Android upgrades & Google Play uploads."
           fi
 
       - name: Run host-side unit tests
@@ -147,7 +187,7 @@ jobs:
         continue-on-error: true
         run: gradle :app:testDebugUnitTest --tests "com.example.ExampleRobolectricTest" --no-daemon --no-configuration-cache --stacktrace
 
-      - name: Build compressed & signed Release APK and Play Store AAB
+      - name: Build compressed & signed Release APK + Play Store AAB
         shell: bash
         run: |
           gradle :app:assembleRelease :app:bundleRelease --no-daemon --no-configuration-cache --stacktrace
@@ -163,7 +203,7 @@ jobs:
           APKSIGNER=$(find "${SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
           AAPT2=$(find "${SDK_ROOT}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
 
-          echo "=== Verifying Signed Release APK ==="
+          echo "=== Verifying Signed Release APK (v2/v3) ==="
           "${APKSIGNER}" verify --verbose --print-certs "${RELEASE_APK}"
 
           echo "=== Verifying Non-Debuggable Release Manifest ==="
@@ -206,32 +246,41 @@ jobs:
         shell: bash
         run: rm -f "${{ runner.temp }}/my-upload-key.jks"
 
-      - name: Generate SHA-256 checksums & build summary
+      - name: Generate SHA-256 checksums, release notes & build summary
         shell: bash
         run: |
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          APK_SIZE=$(du -h "TripperSync-${{ steps.version.outputs.tag }}-release.apk" | cut -f1)
-          AAB_SIZE=$(du -h "TripperSync-${{ steps.version.outputs.tag }}-release.aab" | cut -f1)
-          {
-            echo "## Tripper Sync Signed Release — ${{ steps.version.outputs.tag }}"
-            echo ""
-            echo "- **Signed Release APK:** \`TripperSync-${{ steps.version.outputs.tag }}-release.apk\` (${APK_SIZE}, R8 minified & resource-shrunk)"
-            echo "- **Signed Play Store AAB:** \`TripperSync-${{ steps.version.outputs.tag }}-release.aab\` (${AAB_SIZE})"
-            echo "- **Embedded Version / Repo:** \`v${{ steps.version.outputs.version_name }}\` (code \`${{ steps.version.outputs.version_code }}\`) · \`${{ github.repository }}\`"
-            echo "- **Signing Mode:** \`${{ steps.signing.outputs.mode }}\`"
-            echo "- **Play Protect Audit:** Passed (v2/v3 signed, non-debuggable, zero prohibited permissions)"
-            if [ "${{ steps.signing.outputs.mode }}" = "ephemeral" ]; then
-              echo ""
-              echo "> **Important:** Configure \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` in GitHub Repository Secrets before publishing production updates so Android allows in-place upgrades and Play Store accepts your AAB."
-            fi
-            echo ""
-            echo "### SHA-256 Checksums"
-            echo '```'
-            cat SHA256SUMS.txt
-            echo '```'
-          } >> "${GITHUB_STEP_SUMMARY}"
+          APK_FILE="TripperSync-${{ steps.version.outputs.tag }}-release.apk"
+          AAB_FILE="TripperSync-${{ steps.version.outputs.tag }}-release.aab"
+          APK_SIZE=$(du -h "${APK_FILE}" | cut -f1)
+          AAB_SIZE=$(du -h "${AAB_FILE}" | cut -f1)
+          cd ..
+
+          cat > "${{ runner.temp }}/release-notes.md" <<EOF
+          ## Tripper Sync ${{ steps.version.outputs.tag }}
+
+          - **Signed Release APK:** \`${APK_FILE}\` (${APK_SIZE}, R8 minified & resource-shrunk)
+          - **Play Store Bundle (AAB):** \`${AAB_FILE}\` (${AAB_SIZE})
+          - **Version:** \`${{ steps.version.outputs.version_name }}\` (versionCode \`${{ steps.version.outputs.version_code }}\`)
+          - **Signing Certificate:** \`${{ steps.signing.outputs.mode }}\` (APK Signature Scheme v2/v3 verified)
+          - **Google Play Protect Audit:** Passed (non-debuggable, zero prohibited permissions)
+
+          ### SHA-256 Checksums
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if [ "${{ steps.signing.outputs.mode }}" = "ephemeral" ]; then
+            cat >> "${{ runner.temp }}/release-notes.md" <<'EOF'
+
+          > **Tip for seamless in-place updates:** Add `KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` under **Repository Settings → Secrets and variables → Actions** so every release shares your permanent upload key (`alias: upload`).
+          EOF
+          fi
+
+          cat "${{ runner.temp }}/release-notes.md" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload signed release artifacts
         uses: actions/upload-artifact@v4
@@ -248,8 +297,10 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: Tripper Sync ${{ steps.version.outputs.tag }}
+          body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: true
-          make_latest: true
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.version.outputs.prerelease != 'true' }}
           files: dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
