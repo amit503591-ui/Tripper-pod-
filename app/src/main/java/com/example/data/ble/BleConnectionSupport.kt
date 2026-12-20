@@ -178,6 +178,31 @@ object BleConnectionSupport {
         }
     }
 
+    fun formatPairingVariant(variant: Int): String = when (variant) {
+        0 -> "PIN entry"
+        1 -> "Passkey entry"
+        2 -> "Passkey confirmation"
+        3 -> "Pairing consent"
+        4 -> "Display passkey"
+        5 -> "Display PIN"
+        else -> "variant=$variant"
+    }
+
+    /**
+     * Returns a concise, single-sentence recovery step based on the last GATT failure code.
+     */
+    fun buildNoResponseHint(lastGattErrorCode: Int?, isBonded: Boolean): String = when (lastGattErrorCode) {
+        8, 62 -> "No reply from Pod: turn the physical ignition key OFF→ON (kill switch won't reset BLE), stay within 1m, and force-close the official Royal Enfield app."
+        5, 15, 137 -> "Pod requires encrypted PIN pairing: turn ignition ON and tap Pair PIN to trigger the 6-digit code on the Pod screen."
+        19, 22 -> if (isBonded) {
+            "Pod dropped the old bond: open BT Settings, Forget/Unpair RE_DISP, toggle Bluetooth OFF/ON, and tap Pair PIN."
+        } else {
+            "Pod closed the link: force-close the official Royal Enfield app (it holds the single BLE slot) and tap Pair PIN."
+        }
+        133 -> "Android BLE stack error 133: toggle Bluetooth OFF→ON, unpair stale RE_DISP in BT Settings, and retry within 2 minutes of turning the key ON."
+        else -> "No response from Pod: cycle the ignition key ON, force-close the official Royal Enfield app, and retry."
+    }
+
     /**
      * Formats a concise, privacy-safe plain-text diagnostic report for copying to clipboard.
      */

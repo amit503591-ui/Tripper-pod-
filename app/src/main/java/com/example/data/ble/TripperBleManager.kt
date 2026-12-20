@@ -151,6 +151,7 @@ class TripperBleManager(private val appContext: Context) {
     private var activeTargetName: String = "Tripper Pod"
     private var activeAutoConnectMode: Boolean = false
     private var currentAttemptCount: Int = 0
+    private var requestBondOnConnected: Boolean = false
     private var waitingForBondBeforeConnect: Boolean = false
     private var waitingForBondBeforeDiscovery: Boolean = false
     private var autoBondTriedThisSession: Boolean = false
@@ -221,7 +222,8 @@ class TripperBleManager(private val appContext: Context) {
                     val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, -1)
                     val addr = device?.address
                     if (addr != null && addr.equals(activeTargetAddress, ignoreCase = true)) {
-                        appendDiagnostic("Android OS pairing prompt triggered (variant=$variant) — confirm 6-digit PIN on Pod")
+                        val variantLabel = BleConnectionSupport.formatPairingVariant(variant)
+                        appendDiagnostic("OS pairing prompt received ($variantLabel) — check Tripper Pod for 6-digit PIN")
                     }
                 }
             }
@@ -273,6 +275,7 @@ class TripperBleManager(private val appContext: Context) {
 
             BluetoothDevice.BOND_BONDED -> {
                 bondWatchdogJob?.cancel()
+                requestBondOnConnected = false
                 appendDiagnostic("Bluetooth bond established with $activeTargetName")
                 if (waitingForBondBeforeConnect) {
                     waitingForBondBeforeConnect = false
@@ -666,8 +669,13 @@ class TripperBleManager(private val appContext: Context) {
     }
 
     /**
-     * Initiates Android OS Bluetooth pairing (6-digit PIN prompt on Tripper Pod) if unbonded,
-     * then automatically connects to GATT using the preserved BluetoothDevice handle.
+     * Initiates reliable BLE LE-first 6-digit PIN pairing for Royal Enfield Tripper Pod (RE_DISP).
+     *
+     * CRITICAL: Never calls `device.createBond()` blindly while disconnected, because Android
+     * may attempt a Classic BR/EDR page on Dual-Mode/Unknown peripherals — causing zero response
+     * from the Tripper Pod screen. Instead, we open an active `TRANSPORT_LE` GATT link FIRST
+     * and invoke `gatt.device.createBond()` over the live LE link so Android sends a real
+     * BLE SMP Pairing Request and the Pod displays its 6-digit PIN.
      */
     @SuppressLint("MissingPermission")
     fun pairAndConnect(address: String, fallbackName: String = "Tripper Pod") {
@@ -689,7 +697,7 @@ class TripperBleManager(private val appContext: Context) {
         }
 
         if (device.bondState == BluetoothDevice.BOND_BONDED) {
-            appendDiagnostic("$fallbackName already paired — connecting directly")
+            appendDiagnostic("$fallbackName already paired — connecting directly over BLE LE")
             connectToDevice(address, fallbackName, autoConnectOnIgnition = false)
             return
         }
@@ -698,47 +706,24 @@ class TripperBleManager(private val appContext: Context) {
         autoReconnectJob?.cancel()
         connectJob?.cancel()
         bondWatchdogJob?.cancel()
+        waitingForBondBeforeConnect = false
+        waitingForBondBeforeDiscovery = false
+        requestBondOnConnected = true
+        autoBondTriedThisSession = true
+        classicSppTriedThisSession = false
 
-        connectJob = scope.launch {
-            stopScanOnMain(updateState = false)
-            disconnectInternal(updateState = false, keepAutoReconnect = false)
-            delay(350L)
+        activeTargetAddress = address
+        activeTargetName = fallbackName
+        activeAutoConnectMode = false
+        currentAttemptCount = 0
 
-            activeTargetAddress = address
-            activeTargetName = fallbackName
-            waitingForBondBeforeConnect = true
-            waitingForBondBeforeDiscovery = false
-            autoBondTriedThisSession = true
-
-            _state.update {
-                it.copy(
-                    status = BleConnectionStatus.BONDING,
-                    connectedDeviceName = fallbackName,
-                    connectedDeviceAddress = address,
-                    bondStateLabel = "Pairing (PIN)…",
-                    lastGattErrorCode = null,
-                    statusMessage = "Requesting pairing with $fallbackName — enter 6-digit PIN shown on Pod…"
-                )
-            }
-
-            val started = withContext(Dispatchers.Main.immediate) {
-                try {
-                    device.createBond()
-                } catch (e: Exception) {
-                    appendDiagnostic("createBond failed: ${e.localizedMessage}", isError = true)
-                    false
-                }
-            }
-
-            if (!started) {
-                waitingForBondBeforeConnect = false
-                appendDiagnostic("OS createBond declined — trying direct BLE GATT connect")
-                connectToDevice(address, fallbackName, autoConnectOnIgnition = false)
-            } else {
-                appendDiagnostic("Initiated OS PIN bond for $fallbackName ($address)")
-                startBondWatchdog(device)
-            }
-        }
+        appendDiagnostic("Starting LE-first PIN pairing → $fallbackName ($address)")
+        attemptGattConnect(
+            address = address,
+            fallbackName = fallbackName,
+            autoConnectOnIgnition = false,
+            attemptNumber = 1
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -757,6 +742,7 @@ class TripperBleManager(private val appContext: Context) {
         autoReconnectJob?.cancel()
         connectJob?.cancel()
         bondWatchdogJob?.cancel()
+        requestBondOnConnected = false
         waitingForBondBeforeConnect = false
         waitingForBondBeforeDiscovery = false
         autoBondTriedThisSession = false
@@ -846,8 +832,9 @@ class TripperBleManager(private val appContext: Context) {
             autoConnectOnIgnition = autoConnectOnIgnition
         )
 
-        connectJob?.cancel()
+        val prevJob = connectJob
         connectJob = scope.launch {
+            prevJob?.cancel()
             // Synchronously stop scan, cancel classic discovery & close old GATT/SPP on Main thread FIRST
             stopScanOnMain(updateState = false)
             disconnectInternal(updateState = false, keepAutoReconnect = false)
@@ -1205,6 +1192,11 @@ class TripperBleManager(private val appContext: Context) {
         if (gatt != null && hasBleScanPermissions()) {
             withContext(Dispatchers.Main.immediate) {
                 runCatching { gatt.disconnect() }
+            }
+            // Allow BLE controller to emit LL_TERMINATE_IND before releasing handle
+            // so the Tripper Pod immediately drops the old link and resumes advertising.
+            delay(180L)
+            withContext(Dispatchers.Main.immediate) {
                 runCatching { gatt.close() }
             }
         }
@@ -1540,7 +1532,8 @@ class TripperBleManager(private val appContext: Context) {
             (targetAddr != null && targetAddr.equals(savedAddress, ignoreCase = true))
 
         // 1. If the Pod requires auth/encryption OR an unbonded Tripper Pod dropped the link,
-        //    initiate Android OS 6-digit PIN pairing automatically once per session!
+        //    flag SMP pairing so the next LE connection immediately triggers createBond() OVER LE
+        //    (never blindly calling createBond() while disconnected).
         if (!userManuallyDisconnected &&
             targetAddr != null &&
             BleConnectionSupport.shouldAutoTriggerBond(
@@ -1550,8 +1543,16 @@ class TripperBleManager(private val appContext: Context) {
                 alreadyTriedBond = autoBondTriedThisSession
             )
         ) {
-            appendDiagnostic("GATT $statusCode on ${if (isBonded) "bonded" else "unpaired"} Pod — initiating 6-digit PIN pairing")
-            pairAndConnect(targetAddr, activeTargetName)
+            appendDiagnostic("GATT $statusCode on ${if (isBonded) "bonded" else "unpaired"} Pod — reconnecting over LE to trigger 6-digit PIN")
+            autoBondTriedThisSession = true
+            requestBondOnConnected = true
+            val nextAttempt = (currentAttemptCount + 1).coerceAtMost(BleConnectionSupport.MAX_CONNECT_ATTEMPTS)
+            attemptGattConnect(
+                address = targetAddr,
+                fallbackName = activeTargetName,
+                autoConnectOnIgnition = false,
+                attemptNumber = nextAttempt
+            )
             return
         }
 
@@ -1562,9 +1563,10 @@ class TripperBleManager(private val appContext: Context) {
             currentAttemptCount < BleConnectionSupport.MAX_CONNECT_ATTEMPTS &&
             BleConnectionSupport.isRetryableGattError(statusCode)
 
-        if (canRetry && targetAddr != null) {
+        if (canRetry) {
+            val retryAddr = targetAddr ?: return
             val nextAttempt = currentAttemptCount + 1
-            val backoffMs = 500L * nextAttempt
+            val backoffMs = 600L * nextAttempt
             appendDiagnostic(
                 "Transient GATT $statusCode — escalating to strategy $nextAttempt/${BleConnectionSupport.MAX_CONNECT_ATTEMPTS} in ${backoffMs}ms"
             )
@@ -1576,12 +1578,13 @@ class TripperBleManager(private val appContext: Context) {
                     statusMessage = "GATT $statusCode — switching BLE mode & retrying ($nextAttempt/${BleConnectionSupport.MAX_CONNECT_ATTEMPTS})…"
                 )
             }
-            connectJob?.cancel()
+            val prevJob = connectJob
             connectJob = scope.launch {
+                prevJob?.cancel()
                 disconnectInternal(updateState = false, keepAutoReconnect = false)
                 delay(backoffMs)
                 attemptGattConnect(
-                    address = targetAddr,
+                    address = retryAddr,
                     fallbackName = activeTargetName,
                     autoConnectOnIgnition = false,
                     attemptNumber = nextAttempt
@@ -1648,7 +1651,39 @@ class TripperBleManager(private val appContext: Context) {
                         )
                     }
                     startBondWatchdog(gatt.device)
+                } else if (requestBondOnConnected && bondState == BluetoothDevice.BOND_NONE) {
+                    requestBondOnConnected = false
+                    waitingForBondBeforeDiscovery = true
+                    _state.update {
+                        it.copy(
+                            status = BleConnectionStatus.BONDING,
+                            bondStateLabel = "Pairing (PIN)…",
+                            statusMessage = "LE link open — requesting 6-digit PIN from Tripper Pod…"
+                        )
+                    }
+                    scope.launch {
+                        delay(350L) // Let BLE link settle before initiating SMP pairing
+                        if (!isCurrentSession(sessionId, gatt)) return@launch
+                        val started = withContext(Dispatchers.Main.immediate) {
+                            runCatching { gatt.device.createBond() }.getOrDefault(false)
+                        }
+                        if (started) {
+                            appendDiagnostic("Sent BLE SMP pairing request over active LE link — check Pod screen for PIN")
+                            startBondWatchdog(gatt.device)
+                        } else {
+                            waitingForBondBeforeDiscovery = false
+                            appendDiagnostic("createBond() returned false on LE link — proceeding to GATT service discovery")
+                            _state.update {
+                                it.copy(
+                                    status = BleConnectionStatus.DISCOVERING_SERVICES,
+                                    statusMessage = "Link established — discovering Tripper Pod services…"
+                                )
+                            }
+                            scheduleServiceDiscovery(gatt, sessionId)
+                        }
+                    }
                 } else {
+                    requestBondOnConnected = false
                     _state.update {
                         it.copy(
                             status = BleConnectionStatus.DISCOVERING_SERVICES,

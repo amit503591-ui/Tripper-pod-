@@ -626,6 +626,17 @@ private fun PodHeroCard(
                     ?: preferences.savedPodAddress.takeIf { it.isNotBlank() }
                 val targetName = bleState.connectedDeviceName?.takeIf { it.isNotBlank() }
                     ?: preferences.savedPodName.ifBlank { "Tripper Pod" }
+                val isBonded = bleState.bondStateLabel.contains("Paired", ignoreCase = true)
+                val hint = com.example.data.ble.BleConnectionSupport.buildNoResponseHint(
+                    lastGattErrorCode = bleState.lastGattErrorCode,
+                    isBonded = isBonded
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CopperAmber
+                )
                 if (targetAddr != null) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(
@@ -636,12 +647,12 @@ private fun PodHeroCard(
                             onClick = { onPairTarget(targetAddr, targetName) },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f).height(48.dp).testTag("hero_pair_pin_button")
-                        ) { Text("Pair (PIN)", fontSize = 12.sp) }
+                        ) { Text("Pair PIN", fontSize = 12.sp) }
                         OutlinedButton(
                             onClick = { onRetryTarget(targetAddr, targetName) },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f).height(48.dp).testTag("hero_retry_connect_button")
-                        ) { Text("Retry Link", fontSize = 12.sp) }
+                        ) { Text("Retry", fontSize = 12.sp) }
                         OutlinedButton(
                             onClick = onOpenBluetoothSettings,
                             shape = RoundedCornerShape(12.dp),
@@ -956,41 +967,27 @@ private fun ScannedDeviceRow(
             }
             Spacer(modifier = Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val prioritizePair = !device.isBonded && device.isLikelyTripper && !isCurrentlyConnected && !isCurrentlyConnecting
-                if (prioritizePair) {
+                if (!device.isBonded && !isCurrentlyConnected && !isCurrentlyConnecting) {
                     OutlinedButton(
-                        onClick = onConnect,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.height(48.dp)
-                    ) { Text("Link", fontSize = 12.sp) }
-                    Button(
                         onClick = onPairAndConnect,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.height(48.dp)
-                    ) { Text("Pair PIN", fontSize = 12.sp) }
-                } else {
-                    if (!device.isBonded && !isCurrentlyConnected && !isCurrentlyConnecting) {
-                        OutlinedButton(
-                            onClick = onPairAndConnect,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.height(48.dp)
-                        ) { Text("Pair", fontSize = 12.sp) }
-                    }
-                    Button(
-                        onClick = onConnect,
-                        enabled = !isCurrentlyConnected && !isCurrentlyConnecting,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Text(
-                            text = when {
-                                isCurrentlyConnected -> "Synced"
-                                isCurrentlyConnecting -> "Linking…"
-                                else -> "Connect"
-                            },
-                            fontSize = 12.sp
-                        )
-                    }
+                    ) { Text(if (device.isLikelyTripper) "Pair PIN" else "Pair", fontSize = 12.sp) }
+                }
+                Button(
+                    onClick = onConnect,
+                    enabled = !isCurrentlyConnected && !isCurrentlyConnecting,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text(
+                        text = when {
+                            isCurrentlyConnected -> "Synced"
+                            isCurrentlyConnecting -> "Linking…"
+                            else -> "Connect"
+                        },
+                        fontSize = 12.sp
+                    )
                 }
             }
         }

@@ -429,6 +429,17 @@ class ExampleUnitTest {
         assertTrue(report.contains("Last GATT Error: 133"))
         assertTrue(report.contains("[ERR] GATT state=0 status=133"))
 
+        assertEquals("Passkey entry", com.example.data.ble.BleConnectionSupport.formatPairingVariant(1))
+        assertEquals("Passkey confirmation", com.example.data.ble.BleConnectionSupport.formatPairingVariant(2))
+        assertTrue(
+            com.example.data.ble.BleConnectionSupport.buildNoResponseHint(8, isBonded = false)
+                .contains("kill switch", ignoreCase = true)
+        )
+        assertTrue(
+            com.example.data.ble.BleConnectionSupport.buildNoResponseHint(19, isBonded = true)
+                .contains("Unpair", ignoreCase = true)
+        )
+
         assertEquals("BLE", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE))
         assertEquals("Dual", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_DUAL))
         assertEquals("Classic", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC))
