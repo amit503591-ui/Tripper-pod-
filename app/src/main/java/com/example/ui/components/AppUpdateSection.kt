@@ -154,7 +154,7 @@ fun AppUpdateSection(
                 value = repoInput,
                 onValueChange = { repoInput = it },
                 label = { Text("GitHub Repository (owner/repo)") },
-                placeholder = { Text("e.g. username/tripper-sync") },
+                placeholder = { Text("amit503591-ui/Tripper-pod-") },
                 singleLine = true,
                 enabled = !isChecking,
                 supportingText = {

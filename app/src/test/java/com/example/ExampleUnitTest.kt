@@ -103,6 +103,14 @@ class ExampleUnitTest {
             com.example.data.update.GitHubUpdateRepository.normalizeRepositorySlug("owner/tripper-sync")
         )
         assertEquals(
+            "amit503591-ui/Tripper-pod-",
+            com.example.data.update.GitHubUpdateRepository.normalizeRepositorySlug("amit503591-ui/Tripper-pod-")
+        )
+        assertEquals(
+            "amit503591-ui/Tripper-pod-",
+            com.example.data.update.GitHubUpdateRepository.normalizeRepositorySlug("https://github.com/amit503591-ui/Tripper-pod-")
+        )
+        assertEquals(
             null,
             com.example.data.update.GitHubUpdateRepository.normalizeRepositorySlug("owner/../evil")
         )
@@ -443,5 +451,91 @@ class ExampleUnitTest {
         assertEquals("BLE", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE))
         assertEquals("Dual", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_DUAL))
         assertEquals("Classic", com.example.data.ble.BleConnectionSupport.formatDeviceType(android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC))
+
+        // Silent-bond fallback checks (prevents 45s hang on RE_DISP v12.10 when createBond gets no reply)
+        assertFalse(
+            com.example.data.ble.BleConnectionSupport.shouldFallbackFromSilentBond(
+                bondState = android.bluetooth.BluetoothDevice.BOND_NONE,
+                elapsedMs = 3_000L,
+                pairingRequestReceived = false
+            )
+        )
+        assertTrue(
+            com.example.data.ble.BleConnectionSupport.shouldFallbackFromSilentBond(
+                bondState = android.bluetooth.BluetoothDevice.BOND_NONE,
+                elapsedMs = 6_000L,
+                pairingRequestReceived = false
+            )
+        )
+        assertFalse(
+            com.example.data.ble.BleConnectionSupport.shouldFallbackFromSilentBond(
+                bondState = android.bluetooth.BluetoothDevice.BOND_NONE,
+                elapsedMs = 9_000L,
+                pairingRequestReceived = true
+            )
+        )
+        assertFalse(
+            com.example.data.ble.BleConnectionSupport.shouldFallbackFromSilentBond(
+                bondState = android.bluetooth.BluetoothDevice.BOND_BONDING,
+                elapsedMs = 9_000L,
+                pairingRequestReceived = false
+            )
+        )
+
+        val scanMeta = com.example.data.ble.BleConnectionSupport.formatScanMetadata(
+            name = "RE_DISP",
+            address = "11:22:33:44:55:66",
+            rssi = -54,
+            deviceType = android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE,
+            isBonded = false,
+            serviceUuids = listOf("0000ffe0-0000-1000-8000-00805f9b34fb"),
+            manufacturerSummary = "0x004C:0102"
+        )
+        assertTrue(scanMeta.contains("RE_DISP"))
+        assertTrue(scanMeta.contains("rssi=-54dBm"))
+        assertTrue(scanMeta.contains("mfg=0x004C:0102"))
+
+        val gattTableReport = com.example.data.ble.BleConnectionSupport.buildDiagnosticReport(
+            com.example.domain.model.BleConnectionState(
+                status = com.example.domain.model.BleConnectionStatus.CONNECTED,
+                connectedDeviceName = "RE_DISP",
+                discoveredCharacteristics = listOf(
+                    com.example.domain.model.DiscoveredGattCharacteristic(
+                        serviceUuid = "0000ffe0-0000-1000-8000-00805f9b34fb",
+                        characteristicUuid = "0000ffe1-0000-1000-8000-00805f9b34fb",
+                        canWrite = true,
+                        canWriteNoResponse = true,
+                        canNotify = true,
+                        canRead = true,
+                        isStandardSigService = false
+                    )
+                )
+            )
+        )
+        assertTrue(gattTableReport.contains("--- GATT Table (1) ---"))
+        assertTrue(gattTableReport.contains("[VENDOR] svc=0000ffe0-0000-1000-8000-00805f9b34fb"))
+
+        // Phone-side GATT Server Current Time Service (0x1805 / 0x2A2B / 0x2A0F) encoding checks
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val cal = java.util.Calendar.getInstance(utc).apply {
+            set(2026, java.util.Calendar.DECEMBER, 22, 14, 30, 45)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val ctBytes = com.example.data.ble.TripperGattServerManager.encodeCurrentTimeBytes(cal)
+        assertEquals(10, ctBytes.size)
+        val decodedYear = (ctBytes[0].toInt() and 0xFF) or ((ctBytes[1].toInt() and 0xFF) shl 8)
+        assertEquals(2026, decodedYear)
+        assertEquals(12, ctBytes[2].toInt() and 0xFF)
+        assertEquals(22, ctBytes[3].toInt() and 0xFF)
+        assertEquals(14, ctBytes[4].toInt() and 0xFF)
+        assertEquals(30, ctBytes[5].toInt() and 0xFF)
+        assertEquals(45, ctBytes[6].toInt() and 0xFF)
+        assertEquals(2, ctBytes[7].toInt() and 0xFF) // Tuesday
+
+        val ist = java.util.TimeZone.getTimeZone("Asia/Kolkata")
+        val localInfo = com.example.data.ble.TripperGattServerManager.encodeLocalTimeInfoBytes(ist, cal.timeInMillis)
+        assertEquals(2, localInfo.size)
+        assertEquals(22, localInfo[0].toInt()) // +5:30 = 22 quarter-hours
+        assertEquals(0, localInfo[1].toInt()) // no DST
     }
 }

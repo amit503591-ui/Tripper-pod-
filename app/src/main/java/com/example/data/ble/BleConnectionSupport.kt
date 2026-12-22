@@ -26,6 +26,7 @@ data class BleConnectStrategy(
 object BleConnectionSupport {
 
     const val MAX_CONNECT_ATTEMPTS = 3
+    const val SILENT_BOND_FALLBACK_MS = 6_000L
 
     /** Standard Bluetooth Classic Serial Port Profile (SPP / RFCOMM) UUID. */
     val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
@@ -90,6 +91,22 @@ object BleConnectionSupport {
     }
 
     /**
+     * Detects when raw `createBond()` over an active LE link produced zero response from the Pod
+     * (neither `BOND_BONDING` nor `ACTION_PAIRING_REQUEST`). When true, we stop blocking and
+     * fall back to `discoverServices()` + safe read/CCCD auth probe so the Pod can trigger
+     * its own SMP Security Request / 6-digit PIN display.
+     */
+    fun shouldFallbackFromSilentBond(
+        bondState: Int,
+        elapsedMs: Long,
+        pairingRequestReceived: Boolean
+    ): Boolean {
+        if (pairingRequestReceived) return false
+        if (bondState == BluetoothDevice.BOND_BONDING || bondState == BluetoothDevice.BOND_BONDED) return false
+        return elapsedMs >= SILENT_BOND_FALLBACK_MS
+    }
+
+    /**
      * Determines whether a Classic Bluetooth RFCOMM/SPP fallback socket should be attempted
      * (strictly using public Android SDK `createRfcommSocketToServiceRecord` — zero reflection).
      */
@@ -118,6 +135,21 @@ object BleConnectionSupport {
         BluetoothDevice.DEVICE_TYPE_DUAL -> "Dual"
         BluetoothDevice.DEVICE_TYPE_CLASSIC -> "Classic"
         else -> "Unknown"
+    }
+
+    fun formatScanMetadata(
+        name: String,
+        address: String,
+        rssi: Int,
+        deviceType: Int,
+        isBonded: Boolean,
+        serviceUuids: List<String>,
+        manufacturerSummary: String = ""
+    ): String {
+        val svcPart = if (serviceUuids.isEmpty()) "none" else serviceUuids.joinToString(",") { it.take(8) }
+        val mfgPart = if (manufacturerSummary.isBlank()) "" else " mfg=$manufacturerSummary"
+        return "Found $name ($address) rssi=${rssi}dBm type=${formatDeviceType(deviceType)} " +
+            "bonded=$isBonded svc=[$svcPart]$mfgPart"
     }
 
     /**
@@ -192,15 +224,15 @@ object BleConnectionSupport {
      * Returns a concise, single-sentence recovery step based on the last GATT failure code.
      */
     fun buildNoResponseHint(lastGattErrorCode: Int?, isBonded: Boolean): String = when (lastGattErrorCode) {
-        8, 62 -> "No reply from Pod: turn the physical ignition key OFF→ON (kill switch won't reset BLE), stay within 1m, and force-close the official Royal Enfield app."
-        5, 15, 137 -> "Pod requires encrypted PIN pairing: turn ignition ON and tap Pair PIN to trigger the 6-digit code on the Pod screen."
+        8, 62 -> "No reply from Pod: turn the physical ignition key OFF for 10s then ON (kill switch won't reset BLE), stay within 1m, and force-close the official Royal Enfield app."
+        5, 15, 137 -> "Pod requires encrypted PIN pairing: turn ignition ON and tap Pair PIN within 2 minutes to trigger the 6-digit code on the Pod screen."
         19, 22 -> if (isBonded) {
-            "Pod dropped the old bond: open BT Settings, Forget/Unpair RE_DISP, toggle Bluetooth OFF/ON, and tap Pair PIN."
+            "Pod dropped the old bond (common after v12.10 update): open BT Settings, Forget/Unpair RE_DISP, toggle Bluetooth OFF/ON, and tap Pair PIN."
         } else {
-            "Pod closed the link: force-close the official Royal Enfield app (it holds the single BLE slot) and tap Pair PIN."
+            "Pod closed the link: force-close the official Royal Enfield app (it holds the single BLE slot) and tap Pair PIN within 2 minutes of key ON."
         }
         133 -> "Android BLE stack error 133: toggle Bluetooth OFF→ON, unpair stale RE_DISP in BT Settings, and retry within 2 minutes of turning the key ON."
-        else -> "No response from Pod: cycle the ignition key ON, force-close the official Royal Enfield app, and retry."
+        else -> "No response from Pod: turn physical key OFF 10s→ON, force-close the official Royal Enfield app, and tap Pair PIN within 2 minutes."
     }
 
     /**
@@ -216,6 +248,19 @@ object BleConnectionSupport {
             appendLine("Bond: ${bleState.bondStateLabel} | MTU: ${bleState.negotiatedMtu} | Last GATT Error: ${bleState.lastGattErrorCode ?: "None"}")
             appendLine("Active TX: svc=${bleState.activeServiceUuid ?: "-"} char=${bleState.activeCharacteristicUuid ?: "-"}")
             appendLine("Message: ${bleState.statusMessage}")
+            if (bleState.discoveredCharacteristics.isNotEmpty()) {
+                appendLine("--- GATT Table (${bleState.discoveredCharacteristics.size}) ---")
+                bleState.discoveredCharacteristics.forEach { ch ->
+                    val flags = buildList {
+                        if (ch.canRead) add("R")
+                        if (ch.canWrite) add("W")
+                        if (ch.canWriteNoResponse) add("WNR")
+                        if (ch.canNotify) add("N")
+                    }.joinToString("/")
+                    val tag = if (ch.isStandardSigService) "SIG" else "VENDOR"
+                    appendLine("[$tag] svc=${ch.serviceUuid} char=${ch.characteristicUuid} [$flags]")
+                }
+            }
             appendLine("--- Handshake Log (${bleState.diagnosticLogs.size}) ---")
             bleState.diagnosticLogs.asReversed().forEach { ev ->
                 val tag = if (ev.isError) "ERR" else "INF"

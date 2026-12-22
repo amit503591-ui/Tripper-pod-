@@ -22,7 +22,8 @@ android {
       ?: System.getenv("APP_VERSION_NAME"))?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0"
     val resolvedGithubRepo = (project.findProperty("githubUpdateRepo") as? String
       ?: System.getenv("GITHUB_UPDATE_REPO")
-      ?: System.getenv("GITHUB_REPOSITORY"))?.trim().orEmpty()
+      ?: System.getenv("GITHUB_REPOSITORY"))?.trim()?.takeIf { it.isNotEmpty() }
+      ?: "amit503591-ui/Tripper-pod-"
     val resolvedCommitSha = (System.getenv("GITHUB_SHA") ?: "local").take(7)
 
     versionCode = resolvedVersionCode

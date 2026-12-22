@@ -795,7 +795,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 _appUpdateState.update {
                     it.copy(
                         status = AppUpdateStatus.Error(
-                            "Enter a valid GitHub repository as owner/repo (e.g. username/tripper-sync)."
+                            "Enter a valid GitHub repository as owner/repo (e.g. amit503591-ui/Tripper-pod-)."
                         )
                     )
                 }

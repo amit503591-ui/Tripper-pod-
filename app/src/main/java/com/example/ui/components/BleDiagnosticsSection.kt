@@ -113,10 +113,10 @@ fun BleDiagnosticsSection(
                 color = CopperAmber
             )
             Spacer(modifier = Modifier.height(6.dp))
-            ChecklistTip("1. Turn motorcycle ignition ON so the Tripper Pod screen is awake (advertises as RE_DISP).")
+            ChecklistTip("1. Turn the physical ignition key OFF for 10s, then ON (kill switch won't reset the Tripper Pod BLE module).")
             ChecklistTip("2. Force-close the official Royal Enfield app — Tripper Pods accept only 1 active phone connection.")
-            ChecklistTip("3. First-time setup: tap Pair PIN and enter the 6-digit PIN shown on the Pod screen within 2 minutes of ignition ON.")
-            ChecklistTip("4. If stuck on GATT 133 / Timeout, tap Bluetooth Settings → Forget/Unpair RE_DISP → toggle Bluetooth OFF/ON → retry.")
+            ChecklistTip("3. Within 2 minutes of key ON, tap Pair PIN. If silent, the app auto-probes Pod services with a local CTS clock server.")
+            ChecklistTip("4. After firmware v12.10 updates or GATT 133/19 errors: open BT Settings → Forget RE_DISP → toggle Bluetooth OFF/ON → retry.")
 
             Spacer(modifier = Modifier.height(10.dp))
             Row(

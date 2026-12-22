@@ -188,7 +188,7 @@ class GitHubUpdateRepository {
     ): ReleaseCheckResult = withContext(Dispatchers.IO) {
         val slug = normalizeRepositorySlug(rawRepositorySlug)
             ?: return@withContext ReleaseCheckResult.Failure(
-                "Enter a valid GitHub repository (owner/repo), e.g. myuser/tripper-sync."
+                "Enter a valid GitHub repository (owner/repo), e.g. amit503591-ui/Tripper-pod-."
             )
 
         val apiUrl = if (includePrereleases) {
