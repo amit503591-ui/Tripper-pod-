@@ -187,7 +187,7 @@ jobs:
         continue-on-error: true
         run: gradle :app:testDebugUnitTest --tests "com.example.ExampleRobolectricTest" --no-daemon --no-configuration-cache --stacktrace
 
-      - name: Build compressed & signed Release APK + Play Store AAB
+      - name: Build full-size signed Release APK + Play Store AAB
         shell: bash
         run: |
           gradle :app:assembleRelease :app:bundleRelease --no-daemon --no-configuration-cache --stacktrace
@@ -272,7 +272,7 @@ jobs:
           cat > "${{ runner.temp }}/release-notes.md" <<EOF
           ## Tripper Sync ${{ steps.version.outputs.tag }}
 
-          - **Signed Release APK:** \`${APK_FILE}\` (${APK_SIZE}, R8 minified & resource-shrunk)
+          - **Signed Release APK:** \`${APK_FILE}\` (${APK_SIZE}, full-size unminified)
           - **Play Store Bundle (AAB):** \`${AAB_FILE}\` (${AAB_SIZE})
           - **Version:** \`${{ steps.version.outputs.version_name }}\` (versionCode \`${{ steps.version.outputs.version_code }}\`)
           - **Signing Certificate:** \`${{ steps.signing.outputs.mode }}\` (APK Signature Scheme v2/v3 verified)
