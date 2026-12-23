@@ -144,7 +144,6 @@ fun CockpitScreen(
     incomingCall: IncomingCallHud?,
     nowPlaying: NowPlayingHud,
     isSpeedAlertDismissed: Boolean,
-    isBridgeGranted: Boolean,
     isOnline: Boolean,
     hasOfflineRoute: Boolean,
     offlineRouteTitle: String,

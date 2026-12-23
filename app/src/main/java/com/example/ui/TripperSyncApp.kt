@@ -122,8 +122,6 @@ fun TripperSyncApp(
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val incomingCall by viewModel.incomingCall.collectAsStateWithLifecycle()
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
-    val isBridgeGranted by viewModel.isNotificationAccessGranted.collectAsStateWithLifecycle()
-    val isBridgeConnected by viewModel.isBridgeConnected.collectAsStateWithLifecycle()
     val isOnline by viewModel.isDeviceOnline.collectAsStateWithLifecycle()
     val uiNotice by viewModel.uiNotice.collectAsStateWithLifecycle()
     val isGloveModeActive by viewModel.isGloveModeActive.collectAsStateWithLifecycle()
@@ -159,7 +157,7 @@ fun TripperSyncApp(
         }
     }
 
-    // Refresh Bluetooth, GPS, Install Sources, and Notification Bridge status when returning from Settings
+    // Refresh Bluetooth, GPS, and Notification permission status when returning from Settings
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -483,7 +481,6 @@ fun TripperSyncApp(
                                     incomingCall = incomingCall,
                                     nowPlaying = nowPlaying,
                                     isSpeedAlertDismissed = isSpeedAlertDismissed,
-                                    isBridgeGranted = isBridgeGranted,
                                     isOnline = isOnline,
                                     hasOfflineRoute = planner.hasOfflineCachedRoute,
                                     offlineRouteTitle = planner.offlineCachedRouteTitle,
@@ -618,8 +615,6 @@ fun TripperSyncApp(
                                     locationPermanentlyDenied = locationPermanentlyDenied,
                                     appUpdateState = appUpdateState,
                                     preferences = preferences,
-                                    isNotificationAccessGranted = isBridgeGranted,
-                                    isBridgeConnected = isBridgeConnected,
                                     onRequestAllCorePermissions = { requestAllCorePermissions() },
                                     onRequestBlePermissions = { requestBlePermissions() },
                                     onRequestEnableBluetooth = { requestEnableBluetooth() },
@@ -665,7 +660,6 @@ fun TripperSyncApp(
                                     onForgetSavedPod = viewModel::forgetSavedPod,
                                     onSyncClock = { viewModel.syncClockNow(silent = false) },
                                     onSendTestPulse = viewModel::sendCurrentOrTestTurnPulse,
-                                    onOpenNotificationSettings = viewModel::openNotificationBridgeSettings,
                                     onSetImperialUnits = viewModel::setImperialUnits,
                                     onSetDialTheme = viewModel::setDialTheme,
                                     onSetClockTheme = viewModel::setClockTheme,
@@ -677,9 +671,6 @@ fun TripperSyncApp(
                                     onSetShowSpeedLimit = viewModel::setShowSpeedLimit,
                                     onSetSpeedAlertEnabled = viewModel::setSpeedAlertEnabled,
                                     onSetSpeedAlertToleranceKph = viewModel::setSpeedAlertToleranceKph,
-                                    onSetShowCallOverlay = viewModel::setShowCallOverlay,
-                                    onSetShowMusicControls = viewModel::setShowMusicControls,
-                                    onSetExternalBridge = viewModel::setExternalBridgeEnabled,
                                     onSetAutoReroute = viewModel::setAutoReroute,
                                     onSetSyncClockIdle = viewModel::setSyncClockWhenIdle,
                                     onSetKeepScreenOn = viewModel::setKeepScreenOn,

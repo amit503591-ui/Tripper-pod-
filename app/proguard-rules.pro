@@ -38,4 +38,3 @@
 # Keep Android manifest components
 -keep class com.example.MainActivity { *; }
 -keep class com.example.service.TripperSyncService { *; }
--keep class com.example.data.bridge.TripperBridgeNotificationService { *; }

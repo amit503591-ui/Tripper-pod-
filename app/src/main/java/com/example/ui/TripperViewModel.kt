@@ -109,10 +109,8 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     val bleState: StateFlow<BleConnectionState> = bleManager.state
     val gpsFix: StateFlow<GpsFix> = locationTracker.gpsFix
     val compassTelemetry: StateFlow<CompassTelemetry> = compassManager.telemetry
-    val isBridgeConnected: StateFlow<Boolean> = TripperBridgeBus.isBridgeConnected
     val incomingCall: StateFlow<IncomingCallHud?> = TripperBridgeBus.incomingCall
     val nowPlaying: StateFlow<NowPlayingHud> = TripperBridgeBus.nowPlaying
-    val externalNav: StateFlow<ExternalNavUpdate?> = TripperBridgeBus.externalNav
 
     val preferences: StateFlow<TripperPreferences> = prefsRepo.preferencesFlow.stateIn(
         scope = viewModelScope,
@@ -140,11 +138,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     private val _planner = MutableStateFlow(NavigationPlannerState())
     val planner: StateFlow<NavigationPlannerState> = _planner.asStateFlow()
-
-    private val _isNotificationAccessGranted = MutableStateFlow(
-        runCatching { TripperBridgeBus.isNotificationAccessEnabled(appContext) }.getOrDefault(false)
-    )
-    val isNotificationAccessGranted: StateFlow<Boolean> = _isNotificationAccessGranted.asStateFlow()
 
     private val _isDeviceOnline = MutableStateFlow(checkNetworkOnline())
     val isDeviceOnline: StateFlow<Boolean> = _isDeviceOnline.asStateFlow()
@@ -205,8 +198,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         observeBleConnections()
         observeGpsUpdates()
         observeCompassUpdates()
-        observeExternalNavBridge()
-        observeIncomingCallsForBle()
         loadCachedOfflineRouteSummary()
         startClockHeartbeat()
 
@@ -474,97 +465,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun observeExternalNavBridge() {
-        viewModelScope.launch {
-            externalNav.collect { ext ->
-                if (!preferences.value.externalBridgeEnabled) return@collect
-                // Only mirror external nav (Google Maps / Mappls / Waze) when built-in route isn't active
-                if (_activeRoute.value != null) return@collect
-
-                if (ext != null) {
-                    if (!_activeTripRecorder.value.isRecording) {
-                        beginTripRecording(
-                            title = "${ext.source.displayName} Ride",
-                            originName = "Current GPS",
-                            destinationName = ext.roadName.ifBlank { ext.source.displayName },
-                            sourceLabel = ext.source.displayName,
-                            isManualFreeRide = false
-                        )
-                    }
-                    val arrivalStr = computeArrivalClockString(ext.etaMinutes)
-                    _podDisplay.update {
-                        it.copy(
-                            podMode = PodMode.NAVIGATION,
-                            navSource = ext.source,
-                            isNavigating = true,
-                            isOfflineMode = !_isDeviceOnline.value,
-                            isArrived = ext.maneuver == ManeuverType.ARRIVE,
-                            isOffRoute = ext.maneuver == ManeuverType.REROUTING,
-                            isRerouting = ext.maneuver == ManeuverType.REROUTING,
-                            primaryManeuver = ext.maneuver,
-                            nextManeuver = null,
-                            distanceToTurnMeters = ext.distanceMeters,
-                            distanceLabelOverride = ext.distanceText.ifBlank { null },
-                            stepTotalDistanceMeters = ext.distanceMeters.coerceAtLeast(100.0),
-                            roadName = ext.roadName,
-                            instruction = ext.instruction,
-                            destinationName = ext.source.displayName,
-                            remainingDistanceMeters = ext.remainingDistanceMeters,
-                            etaMinutes = ext.etaMinutes,
-                            arrivalTimeText = arrivalStr,
-                            speedLimitKph = _speedLimitInfo.value.limitKph,
-                            speedLimitRoadName = _speedLimitInfo.value.roadName
-                        )
-                    }
-                    pushNavigationFrameThrottled(force = true)
-                    voiceEngine.announceTurnIfNeeded(
-                        stepKey = "ext_${ext.source.name}_${ext.roadName}",
-                        maneuver = ext.maneuver,
-                        distanceMeters = ext.distanceMeters,
-                        roadName = ext.roadName,
-                        useImperialUnits = preferences.value.useImperialUnits,
-                        enabled = preferences.value.voicePromptsEnabled
-                    )
-                    val podTag = if (bleState.value.isConnected) "Pod Synced" else "Mirror Ready"
-                    TripperSyncService.startOrUpdate(
-                        appContext,
-                        title = "${ext.source.displayName} · ${ext.maneuver.shortLabel}",
-                        subtitle = "${ext.roadName} · $podTag"
-                    )
-                } else if (_podDisplay.value.navSource != ExternalNavSource.BUILT_IN) {
-                    if (_activeTripRecorder.value.isRecording && !_activeTripRecorder.value.isManualFreeRide) {
-                        finishAndPersistActiveTrip(fallbackDistanceMeters = 0.0, notifyUser = false)
-                    }
-                    TripperSyncService.stop(appContext)
-                    _podDisplay.value = buildIdleDisplayState(selectedIdleMode)
-                    if (bleState.value.isConnected) {
-                        bleManager.sendClearFrame()
-                    }
-                }
-            }
-        }
-    }
-
-    private fun observeIncomingCallsForBle() {
-        viewModelScope.launch {
-            var lastCallerSent: String? = null
-            incomingCall.collect { call ->
-                if (!preferences.value.showCallOverlay) return@collect
-                if (call != null && call.callerName != lastCallerSent) {
-                    lastCallerSent = call.callerName
-                    if (bleState.value.isConnected) {
-                        bleManager.sendCallAlertFrame(call.callerName, isActive = true)
-                    }
-                } else if (call == null && lastCallerSent != null) {
-                    lastCallerSent = null
-                    if (bleState.value.isConnected) {
-                        bleManager.sendCallAlertFrame("", isActive = false)
-                    }
-                }
-            }
-        }
-    }
-
     private fun startClockHeartbeat() {
         viewModelScope.launch {
             while (isActive) {
@@ -612,8 +512,8 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     // --- Mode Switching (Clock / Compass Direction-Only / Navigation) ---
 
     fun setPodMode(mode: PodMode) {
-        if (mode == PodMode.NAVIGATION && _activeRoute.value == null && externalNav.value == null) {
-            postNotice("Plan a route or start Google Maps / Mappls / Waze to enter Navigation mode")
+        if (mode == PodMode.NAVIGATION && _activeRoute.value == null) {
+            postNotice("Plan a route in Navigate to enter Navigation mode")
             return
         }
         if (mode != PodMode.NAVIGATION) {
@@ -622,7 +522,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         _podDisplay.update {
             it.copy(
                 podMode = mode,
-                isNavigating = mode == PodMode.NAVIGATION && (_activeRoute.value != null || externalNav.value != null),
+                isNavigating = mode == PodMode.NAVIGATION && _activeRoute.value != null,
                 primaryManeuver = if (mode == PodMode.CLOCK) ManeuverType.IDLE_CLOCK else it.primaryManeuver
             )
         }
@@ -644,7 +544,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     fun onPermissionsUpdated() {
         bleManager.refreshAdapterStatus()
-        _isNotificationAccessGranted.value = TripperBridgeBus.isNotificationAccessEnabled(appContext)
         _isDeviceOnline.value = checkNetworkOnline()
         _permissionState.value = computePermissionState()
         if (locationTracker.hasLocationPermission()) {
@@ -654,7 +553,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     fun refreshSystemStatus() {
         bleManager.refreshAdapterStatus()
-        _isNotificationAccessGranted.value = TripperBridgeBus.isNotificationAccessEnabled(appContext)
         _isDeviceOnline.value = checkNetworkOnline()
         _permissionState.value = computePermissionState()
     }
@@ -710,10 +608,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             appContext.startActivity(intent)
         }
-    }
-
-    fun openNotificationBridgeSettings() {
-        TripperBridgeBus.openNotificationAccessSettings(appContext)
     }
 
     fun hasBlePermissions(): Boolean = bleManager.hasBleScanPermissions()
@@ -887,7 +781,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     fun answerIncomingCall() {
         if (!TripperBridgeBus.triggerAnswerCall()) {
-            postNotice("Enable Notification Access Bridge to answer calls from HUD")
+            TripperBridgeBus.dismissCallOverlay()
         }
     }
 
@@ -1204,8 +1098,8 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         val launched = TripperBridgeBus.launchExternalNavigationApp(appContext, source, destPoint, destName)
         if (!launched) {
             postNotice("${source.displayName} is not installed on this device")
-        } else if (!_isNotificationAccessGranted.value) {
-            postNotice("Opened ${source.displayName} — enable Notification Bridge in Pod BLE tab to mirror turns")
+        } else {
+            postNotice("Opened ${source.displayName}")
         }
     }
 
@@ -1749,10 +1643,6 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     fun setShowMusicControls(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setShowMusicControls(enabled) }
-    }
-
-    fun setExternalBridgeEnabled(enabled: Boolean) {
-        viewModelScope.launch { prefsRepo.setExternalBridgeEnabled(enabled) }
     }
 
     fun setAutoReroute(enabled: Boolean) {

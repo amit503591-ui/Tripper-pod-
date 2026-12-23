@@ -83,17 +83,6 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice|location" />
 
-        <!-- Bridges Google Maps / Mappls / Waze (online & offline), Music controls, and Caller HUD -->
-        <service
-            android:name=".data.bridge.TripperBridgeNotificationService"
-            android:exported="true"
-            android:label="Tripper Sync Navigation &amp; Ride Bridge"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>
-
     </application>
 
 </manifest>

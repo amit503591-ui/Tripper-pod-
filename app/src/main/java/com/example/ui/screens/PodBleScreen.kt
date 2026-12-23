@@ -98,8 +98,6 @@ fun PodBleScreen(
     locationPermanentlyDenied: Boolean,
     appUpdateState: AppUpdateState,
     preferences: TripperPreferences,
-    isNotificationAccessGranted: Boolean,
-    isBridgeConnected: Boolean,
     onRequestAllCorePermissions: () -> Unit,
     onRequestBlePermissions: () -> Unit,
     onRequestEnableBluetooth: () -> Unit,
@@ -120,7 +118,6 @@ fun PodBleScreen(
     onForgetSavedPod: () -> Unit,
     onSyncClock: () -> Unit,
     onSendTestPulse: () -> Unit,
-    onOpenNotificationSettings: () -> Unit,
     onSetImperialUnits: (Boolean) -> Unit,
     onSetDialTheme: (PodDialTheme) -> Unit,
     onSetClockTheme: (ClockTheme) -> Unit,
@@ -132,9 +129,6 @@ fun PodBleScreen(
     onSetShowSpeedLimit: (Boolean) -> Unit,
     onSetSpeedAlertEnabled: (Boolean) -> Unit,
     onSetSpeedAlertToleranceKph: (Int) -> Unit,
-    onSetShowCallOverlay: (Boolean) -> Unit,
-    onSetShowMusicControls: (Boolean) -> Unit,
-    onSetExternalBridge: (Boolean) -> Unit,
     onSetAutoReroute: (Boolean) -> Unit,
     onSetSyncClockIdle: (Boolean) -> Unit,
     onSetKeepScreenOn: (Boolean) -> Unit,
@@ -261,12 +255,6 @@ fun PodBleScreen(
                             onCheckedChange = onSetVoicePromptsEnabled
                         )
                         SettingSwitchRow(
-                            title = "Mirror Google Maps & Waze",
-                            subtitle = if (isNotificationAccessGranted) "Bridge active" else "Needs Notification Access below",
-                            checked = preferences.externalBridgeEnabled,
-                            onCheckedChange = onSetExternalBridge
-                        )
-                        SettingSwitchRow(
                             title = "Speed limit alerts",
                             subtitle = "Show posted road limits and overspeed warning",
                             checked = preferences.speedAlertEnabled,
@@ -285,16 +273,14 @@ fun PodBleScreen(
                 }
             }
 
-            // 4. Collapsible: Permissions & Maps Bridge
+            // 4. Collapsible: Permissions
             item {
                 CollapsibleSettingsGroup(
-                    title = "Permissions & Maps Bridge",
-                    subtitle = if (permissionState.allCoreRidePermissionsGranted && isNotificationAccessGranted) {
+                    title = "Permissions",
+                    subtitle = if (permissionState.allCoreRidePermissionsGranted) {
                         "All ready"
-                    } else if (!permissionState.allCoreRidePermissionsGranted) {
-                        "Bluetooth & GPS setup needed"
                     } else {
-                        "Enable Maps & Call bridge"
+                        "Bluetooth & GPS setup needed"
                     },
                     icon = Icons.Filled.Security,
                     accentColor = if (permissionState.allCoreRidePermissionsGranted) PodMint else CopperAmber,
@@ -313,20 +299,6 @@ fun PodBleScreen(
                         onRequestNotifications = onRequestNotificationPermission,
                         onOpenAppSettings = onOpenAppSettings
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = onOpenNotificationSettings,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("open_notification_access_button")
-                    ) {
-                        Text(
-                            if (isNotificationAccessGranted) {
-                                if (isBridgeConnected) "Maps & Call Bridge Active" else "Manage Notification Access"
-                            } else {
-                                "Enable Google Maps / Call Bridge"
-                            }
-                        )
-                    }
                 }
             }
 
@@ -380,18 +352,6 @@ fun PodBleScreen(
                             )
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        SettingSwitchRow(
-                            title = "Caller banner on ride screen",
-                            subtitle = "Answer or decline without leaving navigation",
-                            checked = preferences.showCallOverlay,
-                            onCheckedChange = onSetShowCallOverlay
-                        )
-                        SettingSwitchRow(
-                            title = "Music controls while playing",
-                            subtitle = "Shows compact bar only when audio is active",
-                            checked = preferences.showMusicControls,
-                            onCheckedChange = onSetShowMusicControls
-                        )
                         SettingSwitchRow(
                             title = "Auto-reroute when off course",
                             subtitle = "Recalculates route automatically",

@@ -1,13 +1,11 @@
 package com.example.data.bridge
 
 import android.app.PendingIntent
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
 import android.os.SystemClock
-import android.provider.Settings
 import android.view.KeyEvent
 import com.example.domain.model.ExternalNavSource
 import com.example.domain.model.ExternalNavUpdate
@@ -19,11 +17,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Process-level event bus bridging Android's NotificationListenerService, MediaSessionManager,
- * and AudioManager to TripperViewModel for:
- *  - Google Maps / Mappls / Waze live turn-by-turn mirroring (online & offline)
- *  - Non-interrupting Caller Name HUD + 1-tap Answer / Decline
- *  - Non-interrupting Music Now-Playing & transport controls
+ * Process-level event bus handling safe, zero-extra-permission integrations:
+ *  - Launching external navigation apps (Google Maps / Mappls / Waze) via explicit intents
+ *  - Dispatching standard hardware media transport keys via AudioManager
+ *  - Optional in-process state flows for navigation / call / media HUD overlays
  */
 object TripperBridgeBus {
 
@@ -132,30 +129,9 @@ object TripperBridgeBus {
         audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
     }
 
-    fun isNotificationAccessEnabled(context: Context): Boolean {
-        val flat = Settings.Secure.getString(
-            context.contentResolver,
-            "enabled_notification_listeners"
-        ) ?: return false
-        val expected = ComponentName(context, TripperBridgeNotificationService::class.java)
-        return flat.split(':').any { entry ->
-            ComponentName.unflattenFromString(entry) == expected
-        }
-    }
-
-    fun openNotificationAccessSettings(context: Context) {
-        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        try {
-            context.startActivity(intent)
-        } catch (_: Exception) {
-        }
-    }
-
     /**
      * Launches turn-by-turn navigation directly in Google Maps, Mappls (MapmyIndia), or Waze
-     * while TripperBridgeNotificationService mirrors its turn prompts to the Tripper Pod.
+     * using standard explicit VIEW intents (zero sensitive permissions required).
      */
     fun launchExternalNavigationApp(
         context: Context,

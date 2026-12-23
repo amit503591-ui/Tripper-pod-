@@ -6,8 +6,8 @@ Companion Android app for Royal Enfield motorcycle owners that syncs real-time t
 ## Core Features
 - **Bluetooth LE Scanner & Auto-Reconnect:** Scans and pairs with Tripper Pods and automatically reconnects when bike ignition turns ON.
 - **Tripper Pod Battery Monitor:** Displays live pod battery percentage via BLE Battery Service (`180F`/`2A19`) and custom pod telemetry frames on the Cockpit dashboard and Pod BLE screen.
-- **Turn-by-Turn & External Maps Bridge:** Built-in OSRM routing with offline route caching, plus live online/offline notification bridge for Google Maps, Mappls, and Waze.
-- **Compass Mode, Clock Themes & Speed Limits:** Hardware sensor direction-only compass, 4 customizable clock faces, customizable ETA modes, Night/Stealth modes, background Call/Music HUD, and live OSM road speed limits.
+- **Turn-by-Turn & External Maps Handoff:** Built-in OSRM routing with offline route caching, plus one-tap handoff to Google Maps, Mappls, and Waze.
+- **Compass Mode, Clock Themes & Speed Limits:** Hardware sensor direction-only compass, 4 customizable clock faces, customizable ETA modes, Night/Stealth modes, and live OSM road speed limits.
 
 ## Automated Signed APK Releases on GitHub
 Every push to `main` / `master`, any `v*` tag push (e.g. `v1.2.0`), or a manual trigger of **Actions → Auto Build & Publish Signed Release** automatically runs unit tests, audits Google Play Protect compliance, builds a full-size (unminified) signed Release APK + Play Store AAB + `SHA256SUMS.txt`, and publishes them to **GitHub Releases** (detected automatically by the app's built-in updater).

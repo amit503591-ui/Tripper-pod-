@@ -168,6 +168,7 @@ jobs:
             "android.permission.CALL_PHONE"
             "android.permission.PACKAGE_USAGE_STATS"
             "android.permission.BIND_ACCESSIBILITY_SERVICE"
+            "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
           )
 
           for PERM in "${PROHIBITED_PERMS[@]}"; do
