@@ -538,4 +538,172 @@ class ExampleUnitTest {
         assertEquals(22, localInfo[0].toInt()) // +5:30 = 22 quarter-hours
         assertEquals(0, localInfo[1].toInt()) // no DST
     }
+
+    @Test
+    fun mtuChunkingAutoDuskClockFormatAndDeviceInfoWork() {
+        val payload = ByteArray(47) { it.toByte() }
+        val mtu23Chunks = com.example.data.ble.BleConnectionSupport.chunkPayloadForMtu(payload, maxChunkBytes = 20)
+        assertEquals(3, mtu23Chunks.size)
+        assertEquals(20, mtu23Chunks[0].size)
+        assertEquals(20, mtu23Chunks[1].size)
+        assertEquals(7, mtu23Chunks[2].size)
+        assertEquals(47, mtu23Chunks.sumOf { it.size })
+
+        val singleChunk = com.example.data.ble.BleConnectionSupport.chunkPayloadForMtu(payload, maxChunkBytes = 182)
+        assertEquals(1, singleChunk.size)
+        assertEquals(47, singleChunk[0].size)
+
+        assertTrue(com.example.data.ble.BleConnectionSupport.chunkPayloadForMtu(ByteArray(0), 20).isEmpty())
+
+        assertEquals(
+            NightDisplayMode.DAYLIGHT,
+            com.example.data.ble.BleConnectionSupport.resolveEffectiveNightMode(NightDisplayMode.AUTO_DUSK, 10)
+        )
+        assertEquals(
+            NightDisplayMode.STEALTH_NIGHT,
+            com.example.data.ble.BleConnectionSupport.resolveEffectiveNightMode(NightDisplayMode.AUTO_DUSK, 20)
+        )
+        assertEquals(
+            NightDisplayMode.COCKPIT_DARK,
+            com.example.data.ble.BleConnectionSupport.resolveEffectiveNightMode(NightDisplayMode.COCKPIT_DARK, 12)
+        )
+
+        assertEquals("00:05", com.example.data.ble.BleConnectionSupport.formatClockText(0, 5, use24Hour = true))
+        assertEquals("12:05 AM", com.example.data.ble.BleConnectionSupport.formatClockText(0, 5, use24Hour = false))
+        assertEquals("12:30 PM", com.example.data.ble.BleConnectionSupport.formatClockText(12, 30, use24Hour = false))
+        assertEquals("2:05 PM", com.example.data.ble.BleConnectionSupport.formatClockText(14, 5, use24Hour = false))
+        assertEquals("14:05", com.example.data.ble.BleConnectionSupport.formatClockText(14, 5, use24Hour = true))
+
+        assertEquals(
+            "12.10",
+            com.example.data.ble.BleConnectionSupport.decodeDeviceInfoAscii(
+                byteArrayOf('1'.code.toByte(), '2'.code.toByte(), '.'.code.toByte(), '1'.code.toByte(), '0'.code.toByte(), 0x00)
+            )
+        )
+        assertEquals(null, com.example.data.ble.BleConnectionSupport.decodeDeviceInfoAscii(byteArrayOf(0x00, 0x01)))
+
+        val frameWithFlags = TripperProtocolEncoder.encodeNavigationFrame(
+            state = PodDisplayState(
+                podMode = PodMode.NAVIGATION,
+                isNavigating = true,
+                primaryManeuver = ManeuverType.LEFT,
+                distanceToTurnMeters = 150.0,
+                roadName = "Ring Rd"
+            ),
+            useImperial = false,
+            etaMode = EtaDisplayMode.TIME_AND_DISTANCE,
+            nightMode = NightDisplayMode.STEALTH_NIGHT,
+            isPhoneLowBattery = true,
+            use24HourClock = false
+        )
+        val flagsByte = frameWithFlags[18].toInt() and 0xFF
+        assertTrue((flagsByte and 0x20) != 0) // Phone low battery flag
+        assertTrue((flagsByte and 0x40) != 0) // 12-hour clock flag
+        assertEquals(TripperProtocolEncoder.computeCrc8(frameWithFlags, frameWithFlags.size - 1), frameWithFlags.last())
+    }
+
+    @Test
+    fun reDispProtocolFramesCrc16AndParsingWork() {
+        val proto = com.example.data.ble.TripperReDispProtocol
+
+        // Standard CRC-16/CCITT-FALSE check vector: "123456789" -> 0x29B1
+        assertEquals(0x29B1, proto.crc16CcittFalse("123456789".toByteArray(Charsets.US_ASCII)))
+
+        // UUID matching (exact + prefix)
+        assertTrue(proto.isReDispServiceUuid(proto.SERVICE_UUID))
+        assertTrue(proto.isReDispServiceUuid("01ff0100-0000-0000-0000-000000000000"))
+        assertFalse(proto.isReDispServiceUuid("0000ffe0-0000-1000-8000-00805f9b34fb"))
+        assertTrue(proto.isReDispCharUuid(proto.CHARACTERISTIC_UUID))
+        assertTrue(
+            proto.isReDispCharUuid(
+                java.util.UUID.fromString("01ff0101-ba5e-f4ee-5ca1-eb1e5e4b1ce0")
+            )
+        )
+
+        // Show-PIN (21 01)
+        val showPin = proto.encodeShowPinFrame()
+        assertEquals(20, showPin.size)
+        assertEquals(0x21, showPin[0].toInt() and 0xFF)
+        assertEquals(0x01, showPin[1].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(showPin))
+
+        // Close / Resume (21 00)
+        val close = proto.encodeCloseOrResumeFrame()
+        assertEquals(20, close.size)
+        assertEquals(0x21, close[0].toInt() and 0xFF)
+        assertEquals(0x00, close[1].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(close))
+
+        // Ping Firmware (03)
+        val ping = proto.encodePingFirmwareFrame()
+        assertEquals(20, ping.size)
+        assertEquals(0x03, ping[0].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(ping))
+
+        // Submit PIN (20 + digits) & invalid rejection
+        assertEquals(null, proto.encodePinSubmitFrame("12"))
+        val pinFrame = proto.encodePinSubmitFrame("123456")
+        assertNotNull(pinFrame)
+        assertEquals(20, pinFrame!!.size)
+        assertEquals(0x20, pinFrame[0].toInt() and 0xFF)
+        assertEquals(1, pinFrame[1].toInt() and 0xFF)
+        assertEquals(6, pinFrame[6].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(pinFrame))
+
+        // Set Time (50)
+        val timeFrame = proto.encodeSetTimeFrame(
+            hour24 = 14,
+            minute = 35,
+            second = 20,
+            dayOfMonth = 23,
+            month1To12 = 12,
+            yearFull = 2026
+        )
+        assertEquals(20, timeFrame.size)
+        assertEquals(0x50, timeFrame[0].toInt() and 0xFF)
+        assertEquals(14, timeFrame[1].toInt() and 0xFF)
+        assertEquals(35, timeFrame[2].toInt() and 0xFF)
+        assertEquals(26, timeFrame[6].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(timeFrame))
+
+        // Navigation Update (10 11)
+        val navFrame = proto.encodeNavFrame(
+            state = PodDisplayState(
+                podMode = PodMode.NAVIGATION,
+                isNavigating = true,
+                primaryManeuver = ManeuverType.RIGHT,
+                nextManeuver = ManeuverType.ROUNDABOUT,
+                roundaboutExit = 2,
+                distanceToTurnMeters = 450.0,
+                remainingDistanceMeters = 12_300.0,
+                etaMinutes = 18,
+                speedLimitKph = 60
+            ),
+            useImperial = false,
+            etaMode = EtaDisplayMode.TIME_AND_DISTANCE,
+            nightMode = NightDisplayMode.STEALTH_NIGHT
+        )
+        assertEquals(20, navFrame.size)
+        assertEquals(0x10, navFrame[0].toInt() and 0xFF)
+        assertEquals(0x11, navFrame[1].toInt() and 0xFF)
+        assertEquals(0x01, navFrame[2].toInt() and 0xFF) // Active nav screen
+        assertTrue(proto.hasValidCrc(navFrame))
+
+        // Corrupted CRC rejected
+        val corrupted = navFrame.copyOf()
+        corrupted[19] = (corrupted[19].toInt() xor 0xFF).toByte()
+        assertFalse(proto.hasValidCrc(corrupted))
+
+        // Response parsing
+        val ack = proto.parsePodResponse(byteArrayOf(0x10, 0x00))
+        assertTrue(ack is com.example.data.ble.TripperReDispProtocol.PodResponse.NavAck)
+
+        val fw = proto.parsePodResponse(byteArrayOf(0x03, 12, 10, 0))
+        assertTrue(fw is com.example.data.ble.TripperReDispProtocol.PodResponse.FirmwareInfo)
+        assertEquals("12.10.0", (fw as com.example.data.ble.TripperReDispProtocol.PodResponse.FirmwareInfo).versionHint)
+
+        val pairEvt = proto.parsePodResponse(byteArrayOf(0x21, 0x01))
+        assertTrue(pairEvt is com.example.data.ble.TripperReDispProtocol.PodResponse.PairingEvent)
+        assertEquals(0x21, (pairEvt as com.example.data.ble.TripperReDispProtocol.PodResponse.PairingEvent).opcode)
+    }
 }

@@ -3,6 +3,7 @@ package com.example.data.ble
 import android.bluetooth.BluetoothDevice
 import android.os.Build
 import com.example.domain.model.BleConnectionState
+import com.example.domain.model.NightDisplayMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -246,6 +247,9 @@ object BleConnectionSupport {
             appendLine("Status: ${bleState.status} | Attempt: ${bleState.connectionAttempt}")
             appendLine("Target: ${bleState.connectedDeviceName ?: "None"} (${bleState.connectedDeviceAddress ?: "-"})")
             appendLine("Bond: ${bleState.bondStateLabel} | MTU: ${bleState.negotiatedMtu} | Last GATT Error: ${bleState.lastGattErrorCode ?: "None"}")
+            if (!bleState.podFirmwareRevision.isNullOrBlank() || !bleState.podModelNumber.isNullOrBlank() || !bleState.podManufacturer.isNullOrBlank()) {
+                appendLine("Device Info: mfg=${bleState.podManufacturer ?: "-"} model=${bleState.podModelNumber ?: "-"} fw=${bleState.podFirmwareRevision ?: "-"}")
+            }
             appendLine("Active TX: svc=${bleState.activeServiceUuid ?: "-"} char=${bleState.activeCharacteristicUuid ?: "-"}")
             appendLine("Message: ${bleState.statusMessage}")
             if (bleState.discoveredCharacteristics.isNotEmpty()) {
@@ -267,5 +271,68 @@ object BleConnectionSupport {
                 appendLine("${fmt.format(Date(ev.timestampMs))} [$tag] ${ev.message}")
             }
         }
+    }
+
+    /**
+     * Splits a BLE GATT payload into ordered slices matching the negotiated ATT payload ceiling
+     * (`(mtu - 3).coerceAtLeast(20)`) so writes never silently truncate when a Pod stays at MTU 23.
+     */
+    fun chunkPayloadForMtu(payload: ByteArray, maxChunkBytes: Int): List<ByteArray> {
+        if (payload.isEmpty()) return emptyList()
+        val safeChunk = maxChunkBytes.coerceAtLeast(20)
+        if (payload.size <= safeChunk) return listOf(payload)
+        val chunks = ArrayList<ByteArray>((payload.size + safeChunk - 1) / safeChunk)
+        var offset = 0
+        while (offset < payload.size) {
+            val end = (offset + safeChunk).coerceAtMost(payload.size)
+            chunks.add(payload.copyOfRange(offset, end))
+            offset = end
+        }
+        return chunks
+    }
+
+    /**
+     * Resolves `NightDisplayMode.AUTO_DUSK` dynamically by local hour so Pod & Cockpit
+     * automatically shift between daylight visibility (06:00–18:59) and night riding (19:00–05:59).
+     */
+    fun resolveEffectiveNightMode(mode: NightDisplayMode, hour24: Int): NightDisplayMode {
+        if (mode != NightDisplayMode.AUTO_DUSK) return mode
+        val normalized = ((hour24 % 24) + 24) % 24
+        return if (normalized in 6..18) NightDisplayMode.DAYLIGHT else NightDisplayMode.STEALTH_NIGHT
+    }
+
+    /**
+     * Formats clock time in either 24-hour (`14:05`) or 12-hour (`2:05 PM`) display format.
+     */
+    fun formatClockText(hour24: Int, minute: Int, use24Hour: Boolean): String {
+        val h = ((hour24 % 24) + 24) % 24
+        val m = minute.coerceIn(0, 59)
+        return if (use24Hour) {
+            String.format(Locale.US, "%02d:%02d", h, m)
+        } else {
+            val period = if (h < 12) "AM" else "PM"
+            val h12 = when {
+                h == 0 -> 12
+                h > 12 -> h - 12
+                else -> h
+            }
+            String.format(Locale.US, "%d:%02d %s", h12, m, period)
+        }
+    }
+
+    /**
+     * Safely decodes standard Bluetooth SIG Device Information Service (0x180A) ASCII strings,
+     * stripping null terminators and non-printable control bytes.
+     */
+    fun decodeDeviceInfoAscii(bytes: ByteArray): String? {
+        if (bytes.isEmpty()) return null
+        val cleaned = buildString(bytes.size) {
+            for (b in bytes) {
+                val c = b.toInt() and 0xFF
+                if (c == 0) break
+                if (c in 0x20..0x7E) append(c.toChar())
+            }
+        }.trim()
+        return cleaned.takeIf { it.isNotEmpty() }
     }
 }

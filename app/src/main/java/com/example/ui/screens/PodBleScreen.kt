@@ -63,7 +63,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -109,6 +111,9 @@ fun PodBleScreen(
     onStopScan: () -> Unit,
     onConnectDevice: (String, String) -> Unit,
     onPairAndConnectDevice: (String, String) -> Unit,
+    onSubmitPodPin: (String) -> Unit,
+    onRequestShowPin: () -> Unit,
+    onDismissPodPinPrompt: () -> Unit,
     onOpenBluetoothSettings: () -> Unit,
     onCopyBleDiagnostics: () -> Unit,
     onSelectGattCharacteristic: (String, String) -> Unit,
@@ -131,6 +136,8 @@ fun PodBleScreen(
     onSetSpeedAlertToleranceKph: (Int) -> Unit,
     onSetAutoReroute: (Boolean) -> Unit,
     onSetSyncClockIdle: (Boolean) -> Unit,
+    onSetUse24HourClock: (Boolean) -> Unit,
+    onSetLowBatteryThresholdPct: (Int) -> Unit,
     onSetKeepScreenOn: (Boolean) -> Unit,
     onSetShowAllBle: (Boolean) -> Unit,
     onSaveCustomUuids: (String, String) -> Unit,
@@ -142,6 +149,7 @@ fun PodBleScreen(
     onOpenGitHubUrl: (String) -> Unit
 ) {
     var showUuidDialog by remember { mutableStateOf(false) }
+    var showManualPinDialog by remember { mutableStateOf(false) }
     var showPermissionsSection by remember {
         mutableStateOf(!permissionState.allCoreRidePermissionsGranted || !permissionState.isBluetoothEnabled)
     }
@@ -188,7 +196,12 @@ fun PodBleScreen(
                     onDisconnect = onDisconnect,
                     onForgetSaved = onForgetSavedPod,
                     onSyncClock = onSyncClock,
-                    onSendTestPulse = onSendTestPulse
+                    onSendTestPulse = onSendTestPulse,
+                    onRequestShowPin = {
+                        onRequestShowPin()
+                        showManualPinDialog = true
+                    },
+                    onOpenPinDialog = { showManualPinDialog = true }
                 )
             }
 
@@ -351,6 +364,20 @@ fun PodBleScreen(
                                 onSelect = onSetSpeedAlertToleranceKph
                             )
                         }
+                        ChipGroupSection(
+                            label = "CLOCK FORMAT",
+                            entries = listOf(true, false),
+                            selected = preferences.use24HourClock,
+                            titleOf = { if (it) "24-Hour" else "12-Hour" },
+                            onSelect = onSetUse24HourClock
+                        )
+                        ChipGroupSection(
+                            label = "PHONE LOW-BATTERY ALERT",
+                            entries = listOf(0, 15, 20, 30),
+                            selected = preferences.lowBatteryAlertThresholdPct,
+                            titleOf = { if (it == 0) "Off" else "$it%" },
+                            onSelect = onSetLowBatteryThresholdPct
+                        )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         SettingSwitchRow(
                             title = "Auto-reroute when off course",
@@ -481,6 +508,21 @@ fun PodBleScreen(
             }
         )
     }
+
+    if (bleState.awaitingPodPin || showManualPinDialog) {
+        TripperPodPinDialog(
+            podName = bleState.connectedDeviceName ?: "Tripper Pod",
+            onRequestShowPin = onRequestShowPin,
+            onDismiss = {
+                showManualPinDialog = false
+                onDismissPodPinPrompt()
+            },
+            onSubmit = { pin ->
+                showManualPinDialog = false
+                onSubmitPodPin(pin)
+            }
+        )
+    }
 }
 
 @Composable
@@ -498,7 +540,9 @@ private fun PodHeroCard(
     onDisconnect: () -> Unit,
     onForgetSaved: () -> Unit,
     onSyncClock: () -> Unit,
-    onSendTestPulse: () -> Unit
+    onSendTestPulse: () -> Unit,
+    onRequestShowPin: () -> Unit,
+    onOpenPinDialog: () -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -551,7 +595,8 @@ private fun PodHeroCard(
                         Text(
                             text = if (bleState.isConnected) {
                                 val bat = bleState.podBatteryPercent?.let { " · Battery $it%" } ?: ""
-                                "Connected$bat"
+                                val fw = bleState.podFirmwareRevision?.let { " · FW $it" } ?: ""
+                                "Connected$bat$fw"
                             } else {
                                 bleState.statusMessage
                             },
@@ -563,6 +608,35 @@ private fun PodHeroCard(
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
                         )
+                        if (bleState.isConnected && bleState.isReDispProtocol) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "RE_DISP 20B",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = PodMint,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(PodMint.copy(alpha = 0.14f))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                                bleState.lastPodAckHex?.takeIf { it.isNotBlank() }?.let { ack ->
+                                    Text(
+                                        text = "RX: $ack",
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 9.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (bleState.isScanning || bleState.isConnectingOrSyncing) {
@@ -707,6 +781,24 @@ private fun PodHeroCard(
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Test Turn")
+                    }
+                }
+                if (bleState.isReDispProtocol) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRequestShowPin,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("redisp_show_pin_button")
+                        ) { Text("Show PIN") }
+                        OutlinedButton(
+                            onClick = onOpenPinDialog,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("redisp_enter_pin_button")
+                        ) { Text("Enter PIN") }
                     }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
@@ -1062,6 +1154,82 @@ private fun CustomUuidDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun TripperPodPinDialog(
+    podName: String,
+    onRequestShowPin: () -> Unit,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit
+) {
+    var pinText by remember { mutableStateOf("") }
+    val isValidPin = pinText.length in 4..6
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Enter Pod PIN") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter the 6-digit pairing PIN displayed on $podName. This sends command 0x20 over 01FF0101.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = pinText,
+                    onValueChange = { raw ->
+                        pinText = raw.filter { it.isDigit() }.take(6)
+                    },
+                    label = { Text("6-digit PIN") },
+                    placeholder = { Text("123456") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    supportingText = {
+                        Text(
+                            text = "${pinText.length}/6 digits",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 11.sp
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("redisp_pin_input")
+                )
+                OutlinedButton(
+                    onClick = onRequestShowPin,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("redisp_resend_show_pin_button")
+                ) {
+                    Text("Re-send Show PIN (21 01)")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(pinText) },
+                enabled = isValidPin,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("redisp_submit_pin_button")
+            ) {
+                Text("Send PIN")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("redisp_cancel_pin_button")
+            ) {
+                Text("Cancel")
+            }
         }
     )
 }

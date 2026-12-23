@@ -37,6 +37,9 @@ object TripperProtocolEncoder {
     val GENERIC_ACCESS_SERVICE_UUID: UUID = UUID.fromString("00001800-0000-1000-8000-00805f9b34fb")
     val GENERIC_ATTRIBUTE_SERVICE_UUID: UUID = UUID.fromString("00001801-0000-1000-8000-00805f9b34fb")
     val DEVICE_INFO_SERVICE_UUID: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
+    val MANUFACTURER_NAME_CHAR_UUID: UUID = UUID.fromString("00002a29-0000-1000-8000-00805f9b34fb")
+    val MODEL_NUMBER_CHAR_UUID: UUID = UUID.fromString("00002a24-0000-1000-8000-00805f9b34fb")
+    val FIRMWARE_REVISION_CHAR_UUID: UUID = UUID.fromString("00002a26-0000-1000-8000-00805f9b34fb")
 
     // Standard Bluetooth SIG Battery Service (BAS) & Client Characteristic Configuration Descriptor
     val BATTERY_SERVICE_UUID: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
@@ -92,7 +95,9 @@ object TripperProtocolEncoder {
         useImperial: Boolean,
         etaMode: EtaDisplayMode,
         nightMode: NightDisplayMode,
-        maxPayloadBytes: Int = 64
+        maxPayloadBytes: Int = 64,
+        isPhoneLowBattery: Boolean = false,
+        use24HourClock: Boolean = true
     ): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(HEADER_MAGIC_0)
@@ -132,6 +137,8 @@ object TripperProtocolEncoder {
         if (state.isArrived) flags = flags or 0x04
         if (state.isOfflineMode) flags = flags or 0x08
         if (state.isExceedingSpeedLimit()) flags = flags or 0x10
+        if (isPhoneLowBattery) flags = flags or 0x20
+        if (!use24HourClock) flags = flags or 0x40
         out.write(flags)
 
         val labelSource = state.roadName.ifBlank { state.instruction }

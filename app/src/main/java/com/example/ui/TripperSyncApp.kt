@@ -123,6 +123,7 @@ fun TripperSyncApp(
     val incomingCall by viewModel.incomingCall.collectAsStateWithLifecycle()
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
     val isOnline by viewModel.isDeviceOnline.collectAsStateWithLifecycle()
+    val phoneBatteryPercent by viewModel.phoneBatteryPercent.collectAsStateWithLifecycle()
     val uiNotice by viewModel.uiNotice.collectAsStateWithLifecycle()
     val isGloveModeActive by viewModel.isGloveModeActive.collectAsStateWithLifecycle()
 
@@ -482,6 +483,7 @@ fun TripperSyncApp(
                                     nowPlaying = nowPlaying,
                                     isSpeedAlertDismissed = isSpeedAlertDismissed,
                                     isOnline = isOnline,
+                                    phoneBatteryPercent = phoneBatteryPercent,
                                     hasOfflineRoute = planner.hasOfflineCachedRoute,
                                     offlineRouteTitle = planner.offlineCachedRouteTitle,
                                     isExpandedScreen = isExpandedScreen,
@@ -645,6 +647,9 @@ fun TripperSyncApp(
                                             showPermissionSheet = true
                                         }
                                     },
+                                    onSubmitPodPin = viewModel::submitPodPin,
+                                    onRequestShowPin = viewModel::requestPodShowPin,
+                                    onDismissPodPinPrompt = viewModel::dismissPodPinPrompt,
                                     onOpenBluetoothSettings = viewModel::openBluetoothSettings,
                                     onCopyBleDiagnostics = viewModel::copyBleDiagnosticsToClipboard,
                                     onSelectGattCharacteristic = viewModel::selectDiscoveredGattCharacteristic,
@@ -673,6 +678,8 @@ fun TripperSyncApp(
                                     onSetSpeedAlertToleranceKph = viewModel::setSpeedAlertToleranceKph,
                                     onSetAutoReroute = viewModel::setAutoReroute,
                                     onSetSyncClockIdle = viewModel::setSyncClockWhenIdle,
+                                    onSetUse24HourClock = viewModel::setUse24HourClock,
+                                    onSetLowBatteryThresholdPct = viewModel::setLowBatteryAlertThresholdPct,
                                     onSetKeepScreenOn = viewModel::setKeepScreenOn,
                                     onSetShowAllBle = viewModel::setShowAllBleDevices,
                                     onSaveCustomUuids = viewModel::saveCustomUuids,

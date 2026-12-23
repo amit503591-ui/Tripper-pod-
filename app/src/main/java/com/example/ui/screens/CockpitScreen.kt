@@ -145,6 +145,7 @@ fun CockpitScreen(
     nowPlaying: NowPlayingHud,
     isSpeedAlertDismissed: Boolean,
     isOnline: Boolean,
+    phoneBatteryPercent: Int? = null,
     hasOfflineRoute: Boolean,
     offlineRouteTitle: String,
     isExpandedScreen: Boolean,
@@ -251,6 +252,54 @@ fun CockpitScreen(
                 val tag = (appUpdateState.status as AppUpdateStatus.UpdateAvailable).release.tagName
                 Spacer(modifier = Modifier.height(12.dp))
                 MinimalUpdatePill(tagName = tag, onClick = onOpenUpdateDialog)
+            }
+
+            val showLowPhoneBattery = preferences.lowBatteryAlertThresholdPct > 0 &&
+                phoneBatteryPercent != null &&
+                phoneBatteryPercent <= preferences.lowBatteryAlertThresholdPct
+            if (showLowPhoneBattery || !isOnline) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (showLowPhoneBattery) {
+                        Surface(
+                            color = CopperAmber.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.border(
+                                1.dp,
+                                CopperAmber.copy(alpha = 0.5f),
+                                RoundedCornerShape(14.dp)
+                            )
+                        ) {
+                            Text(
+                                text = "Phone Battery $phoneBatteryPercent%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = CopperAmber,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    if (!isOnline) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant,
+                                RoundedCornerShape(14.dp)
+                            )
+                        ) {
+                            Text(
+                                text = "Offline · Cached maps ready",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = SteelMuted,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             AnimatedVisibility(

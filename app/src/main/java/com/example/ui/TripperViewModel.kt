@@ -4,11 +4,13 @@ import android.Manifest
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
@@ -16,6 +18,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.data.audio.VoicePromptEngine
+import com.example.data.ble.BleConnectionSupport
 import com.example.data.ble.TripperBleManager
 import com.example.data.bridge.TripperBridgeBus
 import com.example.data.location.LocationTracker
@@ -141,6 +144,9 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     private val _isDeviceOnline = MutableStateFlow(checkNetworkOnline())
     val isDeviceOnline: StateFlow<Boolean> = _isDeviceOnline.asStateFlow()
+
+    private val _phoneBatteryPercent = MutableStateFlow(readPhoneBatteryPercent())
+    val phoneBatteryPercent: StateFlow<Int?> = _phoneBatteryPercent.asStateFlow()
 
     private val _podDisplay = MutableStateFlow(buildIdleDisplayState(PodMode.CLOCK))
     val podDisplay: StateFlow<PodDisplayState> = _podDisplay.asStateFlow()
@@ -472,8 +478,13 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 val hour = cal.get(Calendar.HOUR_OF_DAY)
                 val minute = cal.get(Calendar.MINUTE)
                 val second = cal.get(Calendar.SECOND)
-                val clockText = String.format(Locale.getDefault(), "%02d:%02d", hour, minute)
+                val prefs = preferences.value
+                val clockText = BleConnectionSupport.formatClockText(hour, minute, prefs.use24HourClock)
                 val dateLabel = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(cal.time)
+                val phoneBat = readPhoneBatteryPercent()
+                if (phoneBat != _phoneBatteryPercent.value) {
+                    _phoneBatteryPercent.value = phoneBat
+                }
 
                 if (_activeTripRecorder.value.isRecording) {
                     val elapsed = ((System.currentTimeMillis() - _activeTripRecorder.value.startedAtMs) / 1000L)
@@ -497,12 +508,12 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 val currentMin = hour * 60 + minute
                 if (_podDisplay.value.podMode == PodMode.CLOCK &&
                     bleState.value.isConnected &&
-                    preferences.value.syncClockWhenIdle &&
+                    prefs.syncClockWhenIdle &&
                     currentMin != lastSyncedClockMinute
                 ) {
                     lastSyncedClockMinute = currentMin
-                    val prefs = preferences.value
-                    bleManager.sendClockFrame(hour, minute, second, prefs.clockTheme, prefs.nightDisplayMode)
+                    val effectiveNight = BleConnectionSupport.resolveEffectiveNightMode(prefs.nightDisplayMode, hour)
+                    bleManager.sendClockFrame(hour, minute, second, prefs.clockTheme, effectiveNight)
                 }
                 delay(1_000L)
             }
@@ -812,6 +823,25 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         bleManager.pairAndConnect(address, name)
     }
 
+    fun submitPodPin(pin: String) {
+        val ok = bleManager.submitPodPin(pin)
+        postNotice(
+            if (ok) "PIN sent to Tripper Pod over 01FF0101"
+            else "Enter a valid 4–6 digit PIN while connected to the Pod"
+        )
+    }
+
+    fun requestPodShowPin() {
+        val ok = bleManager.requestShowPin()
+        if (!ok) {
+            postNotice("Connect to an RE_DISP Tripper Pod first to display the pairing PIN")
+        }
+    }
+
+    fun dismissPodPinPrompt() {
+        bleManager.dismissPodPinPrompt()
+    }
+
     fun selectDiscoveredGattCharacteristic(serviceUuid: String, characteristicUuid: String) {
         if (bleManager.selectDiscoveredCharacteristic(serviceUuid, characteristicUuid)) {
             viewModelScope.launch {
@@ -869,12 +899,14 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     fun syncClockNow(silent: Boolean = false) {
         val cal = Calendar.getInstance()
         val prefs = preferences.value
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val effectiveNight = BleConnectionSupport.resolveEffectiveNightMode(prefs.nightDisplayMode, hour)
         val ok = bleManager.sendClockFrame(
-            cal.get(Calendar.HOUR_OF_DAY),
+            hour,
             cal.get(Calendar.MINUTE),
             cal.get(Calendar.SECOND),
             prefs.clockTheme,
-            prefs.nightDisplayMode
+            effectiveNight
         )
         if (!silent) {
             postNotice(if (ok) "Clock & theme synced to Tripper Pod" else "Clock frame logged — pair Pod to send over BLE")
@@ -900,8 +932,15 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 speedLimitKph = _speedLimitInfo.value.limitKph ?: 60
             )
         }
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val effectiveNight = BleConnectionSupport.resolveEffectiveNightMode(prefs.nightDisplayMode, hour)
         val ok = bleManager.sendNavigationFrame(
-            state, prefs.useImperialUnits, prefs.etaDisplayMode, prefs.nightDisplayMode
+            displayState = state,
+            useImperial = prefs.useImperialUnits,
+            etaMode = prefs.etaDisplayMode,
+            nightMode = effectiveNight,
+            isPhoneLowBattery = isPhoneBatteryLow(),
+            use24HourClock = prefs.use24HourClock
         )
         postNotice(
             if (ok) "Turn frame transmitted over BLE GATT"
@@ -1464,7 +1503,11 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             bearingDegrees = fix.bearingDegrees,
             compassAzimuthDegrees = compass.azimuthDegrees,
             compassCardinal = compass.cardinal,
-            clockTimeText = String.format(Locale.getDefault(), "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE)),
+            clockTimeText = BleConnectionSupport.formatClockText(
+                cal.get(Calendar.HOUR_OF_DAY),
+                cal.get(Calendar.MINUTE),
+                preferences.value.use24HourClock
+            ),
             clockHour = cal.get(Calendar.HOUR_OF_DAY),
             clockMinute = cal.get(Calendar.MINUTE),
             clockSecond = cal.get(Calendar.SECOND),
@@ -1499,11 +1542,15 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         if (!force && now - lastBleNavSyncMs < BLE_SYNC_MIN_INTERVAL_MS) return
         lastBleNavSyncMs = now
         val prefs = preferences.value
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val effectiveNight = BleConnectionSupport.resolveEffectiveNightMode(prefs.nightDisplayMode, hour)
         bleManager.sendNavigationFrame(
-            _podDisplay.value,
-            prefs.useImperialUnits,
-            prefs.etaDisplayMode,
-            prefs.nightDisplayMode
+            displayState = _podDisplay.value,
+            useImperial = prefs.useImperialUnits,
+            etaMode = prefs.etaDisplayMode,
+            nightMode = effectiveNight,
+            isPhoneLowBattery = isPhoneBatteryLow(),
+            use24HourClock = prefs.use24HourClock
         )
     }
 
@@ -1516,12 +1563,14 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         lastCompassSyncedAzimuth = compass.azimuthDegrees
 
         val targetBearing = computeTargetBearingIfPlanned()
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val effectiveNight = BleConnectionSupport.resolveEffectiveNightMode(preferences.value.nightDisplayMode, hour)
         bleManager.sendCompassFrame(
             azimuthDegrees = compass.azimuthDegrees,
             cardinal = compass.cardinal,
             targetBearingDegrees = targetBearing,
             speedLimitKph = _speedLimitInfo.value.limitKph,
-            nightMode = preferences.value.nightDisplayMode
+            nightMode = effectiveNight
         )
     }
 
@@ -1550,7 +1599,11 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             bearingDegrees = fix.bearingDegrees,
             compassAzimuthDegrees = compass.azimuthDegrees,
             compassCardinal = compass.cardinal,
-            clockTimeText = String.format(Locale.getDefault(), "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE)),
+            clockTimeText = BleConnectionSupport.formatClockText(
+                cal.get(Calendar.HOUR_OF_DAY),
+                cal.get(Calendar.MINUTE),
+                preferences.value.use24HourClock
+            ),
             clockHour = cal.get(Calendar.HOUR_OF_DAY),
             clockMinute = cal.get(Calendar.MINUTE),
             clockSecond = cal.get(Calendar.SECOND),
@@ -1563,8 +1616,29 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     private fun computeArrivalClockString(etaMinutes: Int): String {
         val cal = Calendar.getInstance()
         cal.add(Calendar.MINUTE, etaMinutes.coerceAtLeast(1))
-        return SimpleDateFormat("HH:mm", Locale.getDefault()).format(cal.time)
+        return BleConnectionSupport.formatClockText(
+            cal.get(Calendar.HOUR_OF_DAY),
+            cal.get(Calendar.MINUTE),
+            preferences.value.use24HourClock
+        )
     }
+
+    private fun isPhoneBatteryLow(): Boolean {
+        val threshold = preferences.value.lowBatteryAlertThresholdPct
+        if (threshold <= 0) return false
+        val pct = _phoneBatteryPercent.value ?: return false
+        return pct <= threshold
+    }
+
+    private fun readPhoneBatteryPercent(): Int? = runCatching {
+        val bm = appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val fromProp = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        if (fromProp != null && fromProp in 1..100) return@runCatching fromProp
+        val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else null
+    }.getOrNull()
 
     private fun checkNetworkOnline(): Boolean = runCatching {
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -1651,6 +1725,14 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
 
     fun setSyncClockWhenIdle(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setSyncClockWhenIdle(enabled) }
+    }
+
+    fun setUse24HourClock(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setUse24HourClock(enabled) }
+    }
+
+    fun setLowBatteryAlertThresholdPct(thresholdPct: Int) {
+        viewModelScope.launch { prefsRepo.setLowBatteryAlertThresholdPct(thresholdPct) }
     }
 
     fun setKeepScreenOn(enabled: Boolean) {

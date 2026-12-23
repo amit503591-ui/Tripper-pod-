@@ -144,6 +144,8 @@ class PreferencesRepository(private val appContext: Context) {
         val CUSTOM_TX_CHAR_UUID = stringPreferencesKey("custom_tx_char_uuid")
         val AUTO_REROUTE = booleanPreferencesKey("auto_reroute")
         val SYNC_CLOCK_IDLE = booleanPreferencesKey("sync_clock_idle")
+        val USE_24_HOUR_CLOCK = booleanPreferencesKey("use_24_hour_clock")
+        val LOW_BATTERY_ALERT_THRESHOLD = intPreferencesKey("low_battery_alert_threshold_pct")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val SHOW_ALL_BLE = booleanPreferencesKey("show_all_ble_devices")
         val RECENT_DESTINATIONS = stringPreferencesKey("recent_destinations")
@@ -189,6 +191,8 @@ class PreferencesRepository(private val appContext: Context) {
             customTxCharacteristicUuid = prefs[Keys.CUSTOM_TX_CHAR_UUID] ?: "",
             autoReroute = prefs[Keys.AUTO_REROUTE] ?: true,
             syncClockWhenIdle = prefs[Keys.SYNC_CLOCK_IDLE] ?: true,
+            use24HourClock = prefs[Keys.USE_24_HOUR_CLOCK] ?: true,
+            lowBatteryAlertThresholdPct = (prefs[Keys.LOW_BATTERY_ALERT_THRESHOLD] ?: 20).coerceIn(0, 50),
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
             showAllBleDevices = prefs[Keys.SHOW_ALL_BLE] ?: false,
             githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO] ?: "",
@@ -318,6 +322,16 @@ class PreferencesRepository(private val appContext: Context) {
 
     suspend fun setSyncClockWhenIdle(enabled: Boolean) {
         appContext.tripperDataStore.edit { it[Keys.SYNC_CLOCK_IDLE] = enabled }
+    }
+
+    suspend fun setUse24HourClock(enabled: Boolean) {
+        appContext.tripperDataStore.edit { it[Keys.USE_24_HOUR_CLOCK] = enabled }
+    }
+
+    suspend fun setLowBatteryAlertThresholdPct(thresholdPct: Int) {
+        appContext.tripperDataStore.edit {
+            it[Keys.LOW_BATTERY_ALERT_THRESHOLD] = thresholdPct.coerceIn(0, 50)
+        }
     }
 
     suspend fun setKeepScreenOn(enabled: Boolean) {
