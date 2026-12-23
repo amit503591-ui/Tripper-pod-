@@ -166,6 +166,10 @@ class TripperSyncService : Service() {
         val notification = buildNotification(title, subtitle)
 
         val fgsType = resolveForegroundServiceType()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && fgsType == 0) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
         } catch (_: SecurityException) {

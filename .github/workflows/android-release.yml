@@ -229,7 +229,13 @@ jobs:
             "android.permission.ACCESS_BACKGROUND_LOCATION"
             "android.permission.RECORD_AUDIO"
             "android.permission.READ_SMS"
+            "android.permission.SEND_SMS"
+            "android.permission.RECEIVE_SMS"
             "android.permission.READ_CALL_LOG"
+            "android.permission.READ_CONTACTS"
+            "android.permission.READ_PHONE_STATE"
+            "android.permission.CALL_PHONE"
+            "android.permission.PACKAGE_USAGE_STATS"
             "android.permission.BIND_ACCESSIBILITY_SERVICE"
           )
 
@@ -239,6 +245,11 @@ jobs:
               exit 1
             fi
           done
+
+          if "${AAPT2}" dump xmltree "${RELEASE_APK}" --file AndroidManifest.xml | grep -q 'usesCleartextTraffic(0x010104ec)=(type 0x12)0xffffffff'; then
+            echo "::error::Play Protect policy violation: usesCleartextTraffic is enabled in Release APK!"
+            exit 1
+          fi
           echo "Play Protect compliance & signature verification PASSED."
 
       - name: Clean up temporary release keystore

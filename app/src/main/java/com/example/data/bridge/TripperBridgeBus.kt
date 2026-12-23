@@ -137,8 +137,10 @@ object TripperBridgeBus {
             context.contentResolver,
             "enabled_notification_listeners"
         ) ?: return false
-        val expected = ComponentName(context, TripperBridgeNotificationService::class.java).flattenToString()
-        return flat.contains(expected) || flat.contains(context.packageName)
+        val expected = ComponentName(context, TripperBridgeNotificationService::class.java)
+        return flat.split(':').any { entry ->
+            ComponentName.unflattenFromString(entry) == expected
+        }
     }
 
     fun openNotificationAccessSettings(context: Context) {
@@ -161,6 +163,7 @@ object TripperBridgeBus {
         destination: GeoPoint,
         destinationName: String
     ): Boolean {
+        if (!destination.latitude.isFinite() || !destination.longitude.isFinite()) return false
         val encodedName = Uri.encode(destinationName)
         val intents = when (source) {
             ExternalNavSource.GOOGLE_MAPS -> listOf(

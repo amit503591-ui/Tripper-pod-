@@ -52,6 +52,7 @@ class GitHubUpdateRepository {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(false)
         .build()
 
     private val moshi = Moshi.Builder().build()
@@ -70,6 +71,8 @@ class GitHubUpdateRepository {
             "github-releases.githubusercontent.com"
         )
         private val KNOWN_ABI_TOKENS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        private const val MAX_API_BODY_BYTES = 1_048_576L // 1 MB safety cap for release JSON
+        private const val MAX_CHECKSUM_BODY_BYTES = 65_536L // 64 KB safety cap for SHA256SUMS.txt
 
         /**
          * Normalizes a user-provided GitHub repository identifier (either `owner/repo` or
@@ -205,6 +208,11 @@ class GitHubUpdateRepository {
 
         runCatching {
             client.newCall(request).execute().use { response ->
+                if (!isTrustedGitHubUrl(response.request.url.toString())) {
+                    return@withContext ReleaseCheckResult.Failure(
+                        "Blocked untrusted redirect while checking GitHub Releases."
+                    )
+                }
                 when (response.code) {
                     404 -> return@withContext ReleaseCheckResult.Failure(
                         "No published GitHub Releases found for $slug yet."
@@ -219,7 +227,7 @@ class GitHubUpdateRepository {
                     )
                 }
 
-                val body = response.body?.string().orEmpty()
+                val body = response.peekBody(MAX_API_BODY_BYTES).string()
                 val dto: GitHubLatestReleaseDto = if (includePrereleases) {
                     val list = releaseListAdapter.fromJson(body).orEmpty()
                         .filterNot { it.draft }
@@ -284,8 +292,8 @@ class GitHubUpdateRepository {
                 .header("User-Agent", "TripperSync-Android-Updater")
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                findExpectedSha256(resp.body?.string().orEmpty(), targetFileName)
+                if (!resp.isSuccessful || !isTrustedGitHubUrl(resp.request.url.toString())) return@use null
+                findExpectedSha256(resp.peekBody(MAX_CHECKSUM_BODY_BYTES).string(), targetFileName)
             }
         }.getOrNull()
     }
