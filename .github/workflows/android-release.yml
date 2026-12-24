@@ -49,24 +49,30 @@ jobs:
       - name: Resolve release version, tag & in-app update metadata
         id: version
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           IS_PRERELEASE="false"
           SHOULD_PUBLISH="true"
 
-          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+          if [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
             if [[ "${TAG}" == *-* ]]; then
               IS_PRERELEASE="true"
             fi
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW_TAG="${{ inputs.release_tag }}"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            RAW_TAG="${INPUT_RELEASE_TAG}"
             if [ -n "${RAW_TAG}" ]; then
               TAG="${RAW_TAG}"
             else
               TAG="v1.0.${GITHUB_RUN_NUMBER}"
             fi
-            IS_PRERELEASE="${{ inputs.prerelease }}"
-            SHOULD_PUBLISH="${{ inputs.publish_release }}"
+            IS_PRERELEASE="${INPUT_PRERELEASE}"
+            SHOULD_PUBLISH="${INPUT_PUBLISH_RELEASE}"
           else
             # Automatic release on push to main / master
             TAG="v1.0.${GITHUB_RUN_NUMBER}"
@@ -261,7 +267,8 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum * > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          sha256sum *.apk *.aab > SHA256SUMS.txt
           cat SHA256SUMS.txt
           APK_FILE="TripperSync-${{ steps.version.outputs.tag }}-release.apk"
           AAB_FILE="TripperSync-${{ steps.version.outputs.tag }}-release.aab"
