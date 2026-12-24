@@ -1,0 +1,49 @@
+{
+  "name": "quicker-pod",
+  "private": true,
+  "version": "2.4.0",
+  "type": "module",
+  "scripts": {
+    "dev:web": "vite",
+    "build:web": "bash scripts/build-web.sh",
+    "deploy:web": "npm run build:web && gh-pages -d dist-site -b gh-pages",
+    "dev:app": "bash scripts/run-android-emulator.sh",
+    "build:app": "bash scripts/build-app.sh",
+    "deploy:app": "bash scripts/deploy-app.sh"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.6.9",
+    "@capacitor/app": "^7.1.2",
+    "@capacitor/core": "^7.6.9",
+    "apk-updater": "file:plugins/apk-updater",
+    "dexie": "^4.4.4",
+    "nav-notifications": "file:plugins/nav-notifications",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-router-dom": "^7.6.2",
+    "ride-launch": "file:plugins/ride-launch",
+    "tripper-ble": "file:plugins/tripper-ble",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.6.9",
+    "@eslint/js": "^9.28.0",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
+    "@vite-pwa/assets-generator": "^1.0.2",
+    "@vitejs/plugin-react": "^4.5.2",
+    "autoprefixer": "^10.4.21",
+    "eslint": "^9.28.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "eslint-plugin-react-refresh": "^0.4.20",
+    "gh-pages": "^6.3.0",
+    "globals": "^16.2.0",
+    "postcss": "^8.5.4",
+    "sharp": "^0.33.5",
+    "tailwindcss": "^3.4.17",
+    "typescript": "~5.8.3",
+    "typescript-eslint": "^8.33.1",
+    "vite": "^6.3.5",
+    "vite-plugin-pwa": "^1.0.0"
+  }
+}

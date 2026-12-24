@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -25,18 +26,15 @@ import androidx.compose.ui.unit.sp
 import com.example.domain.model.ActiveRoute
 import com.example.domain.model.GeoPoint
 import com.example.ui.theme.CopperAmber
-import com.example.ui.theme.GaugeIvory
+import com.example.ui.theme.DaylightMuted
 import com.example.ui.theme.JetBrainsMonoFamily
-import com.example.ui.theme.MachinedBorder
-import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.PodMint
 import com.example.ui.theme.SignalCrimson
-import com.example.ui.theme.SteelDim
 import kotlin.math.max
 
 /**
- * Dark topographic telemetry route canvas plotting the real OSRM GeoJSON route polyline,
- * maneuver waypoints, start/destination pins, and the rider's live GPS fix.
+ * Clean light-mode route preview canvas plotting the route polyline,
+ * turn waypoints, start/destination pins, and the rider's live GPS fix.
  */
 @Composable
 fun RouteMapCanvas(
@@ -48,8 +46,8 @@ fun RouteMapCanvas(
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
-            .background(Color(0xFF0B0E13))
-            .border(1.dp, MachinedBorder.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+            .background(Color(0xFFEEF1F5))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(18.dp))
             .semantics {
                 contentDescription = "Route map preview from ${route.originName} to ${route.destinationName}"
             }
@@ -59,8 +57,8 @@ fun RouteMapCanvas(
             val h = size.height
             val pad = 22.dp.toPx()
 
-            // Subtle radar/topographic grid lines
-            val gridColor = SteelDim.copy(alpha = 0.14f)
+            // Subtle light grid lines
+            val gridColor = Color(0xFFDCE2EA)
             val cols = 6
             val rows = 4
             for (c in 1 until cols) {
@@ -105,24 +103,22 @@ fun RouteMapCanvas(
                 return Offset(x, y)
             }
 
-            // Build route path
             val path = Path()
             route.polyline.forEachIndexed { idx, pt ->
                 val p = project(pt)
                 if (idx == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
             }
 
-            // Soft amber outer glow on route polyline
+            // Soft white casing + crisp amber route line
             drawPath(
                 path = path,
-                color = CopperAmber.copy(alpha = 0.24f),
-                style = Stroke(width = 9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                color = Color.White,
+                style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
             )
-            // Crisp core polyline
             drawPath(
                 path = path,
                 color = CopperAmber,
-                style = Stroke(width = 3.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
             )
 
             // Maneuver waypoint dots
@@ -130,39 +126,38 @@ fun RouteMapCanvas(
                 val p = project(step.maneuverPoint)
                 val isCurrent = idx == activeStepIndex || idx == activeStepIndex + 1
                 drawCircle(
-                    color = if (isCurrent) PodMint else GaugeIvory.copy(alpha = 0.5f),
+                    color = if (isCurrent) PodMint else Color(0xFF9AA5B4),
                     radius = if (isCurrent) 4.5.dp.toPx() else 2.2.dp.toPx(),
                     center = p
                 )
             }
 
-            // Origin pin (Mint)
+            // Origin pin
             val originOffset = project(route.originPoint)
-            drawCircle(color = ObsidianBg, radius = 6.dp.toPx(), center = originOffset)
+            drawCircle(color = Color.White, radius = 6.dp.toPx(), center = originOffset)
             drawCircle(color = PodMint, radius = 4.dp.toPx(), center = originOffset)
 
-            // Destination pin (Signal Crimson)
+            // Destination pin
             val destOffset = project(route.destinationPoint)
-            drawCircle(color = SignalCrimson.copy(alpha = 0.3f), radius = 10.dp.toPx(), center = destOffset)
+            drawCircle(color = SignalCrimson.copy(alpha = 0.25f), radius = 10.dp.toPx(), center = destOffset)
             drawCircle(color = SignalCrimson, radius = 5.dp.toPx(), center = destOffset)
-            drawCircle(color = GaugeIvory, radius = 2.dp.toPx(), center = destOffset)
+            drawCircle(color = Color.White, radius = 2.dp.toPx(), center = destOffset)
 
             // Live Rider GPS Position Marker
             if (currentGps != null) {
                 val gpsOffset = project(currentGps)
-                drawCircle(color = PodMint.copy(alpha = 0.28f), radius = 12.dp.toPx(), center = gpsOffset)
-                drawCircle(color = GaugeIvory, radius = 5.5.dp.toPx(), center = gpsOffset)
+                drawCircle(color = PodMint.copy(alpha = 0.22f), radius = 12.dp.toPx(), center = gpsOffset)
+                drawCircle(color = Color.White, radius = 5.5.dp.toPx(), center = gpsOffset)
                 drawCircle(color = PodMint, radius = 3.8.dp.toPx(), center = gpsOffset)
             }
         }
 
-        // Top-left Telemetry Tag
         Text(
-            text = "LIVE ROUTE TELEMETRY · ${route.steps.size} TURNS",
+            text = "${route.steps.size} TURNS",
             fontFamily = JetBrainsMonoFamily,
             fontSize = 9.sp,
             letterSpacing = 1.sp,
-            color = SteelDim,
+            color = DaylightMuted,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(horizontal = 10.dp, vertical = 8.dp)

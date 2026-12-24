@@ -605,6 +605,7 @@ class ExampleUnitTest {
     @Test
     fun reDispProtocolFramesCrc16AndParsingWork() {
         val proto = com.example.data.ble.TripperReDispProtocol
+        fun toHexCompact(bytes: ByteArray): String = bytes.joinToString("") { "%02X".format(it) }
 
         // Standard CRC-16/CCITT-FALSE check vector: "123456789" -> 0x29B1
         assertEquals(0x29B1, proto.crc16CcittFalse("123456789".toByteArray(Charsets.US_ASCII)))
@@ -620,53 +621,75 @@ class ExampleUnitTest {
             )
         )
 
-        // Show-PIN (21 01)
+        // Exact cross-validated static packets from tripper_protocol.py
         val showPin = proto.encodeShowPinFrame()
-        assertEquals(20, showPin.size)
-        assertEquals(0x21, showPin[0].toInt() and 0xFF)
-        assertEquals(0x01, showPin[1].toInt() and 0xFF)
+        assertEquals("21010000000000000000000000000000000050A7", toHexCompact(showPin))
         assertTrue(proto.hasValidCrc(showPin))
 
-        // Close / Resume (21 00)
         val close = proto.encodeCloseOrResumeFrame()
-        assertEquals(20, close.size)
-        assertEquals(0x21, close[0].toInt() and 0xFF)
-        assertEquals(0x00, close[1].toInt() and 0xFF)
+        assertEquals("2100000000000000000000000000000000004045", toHexCompact(close))
         assertTrue(proto.hasValidCrc(close))
 
-        // Ping Firmware (03)
-        val ping = proto.encodePingFirmwareFrame()
-        assertEquals(20, ping.size)
-        assertEquals(0x03, ping[0].toInt() and 0xFF)
-        assertTrue(proto.hasValidCrc(ping))
+        val pingFw = proto.encodePingFirmwareFrame()
+        assertEquals("03000000000000000000000000000000000045D9", toHexCompact(pingFw))
+        assertTrue(proto.hasValidCrc(pingFw))
 
-        // Submit PIN (20 + digits) & invalid rejection
+        val pingWp = proto.encodePingWaypointFrame()
+        assertEquals("300000000000000000000000000000000000428B", toHexCompact(pingWp))
+        assertTrue(proto.hasValidCrc(pingWp))
+
+        val stopNav = proto.encodeStopNavFrame()
+        assertEquals("10111C00000100FF00000000000000000000F782", toHexCompact(stopNav))
+        assertTrue(proto.hasValidCrc(stopNav))
+
+        val navIdle = proto.encodeNavIdleFrame()
+        assertEquals(20, navIdle.size)
+        assertEquals(0x10, navIdle[0].toInt() and 0xFF)
+        assertEquals(0x11, navIdle[1].toInt() and 0xFF)
+        assertEquals(0x3C, navIdle[2].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(navIdle))
+
+        val loading = proto.encodeLoadingScreenFrame(nightMode = true)
+        assertEquals(0x1C, loading[2].toInt() and 0xFF)
+        assertEquals(0x01, loading[6].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(loading))
+
+        // Submit PIN (0x20 + ASCII digits '0'..'9') & invalid rejection
         assertEquals(null, proto.encodePinSubmitFrame("12"))
         val pinFrame = proto.encodePinSubmitFrame("123456")
         assertNotNull(pinFrame)
         assertEquals(20, pinFrame!!.size)
         assertEquals(0x20, pinFrame[0].toInt() and 0xFF)
-        assertEquals(1, pinFrame[1].toInt() and 0xFF)
-        assertEquals(6, pinFrame[6].toInt() and 0xFF)
+        assertEquals(0x31, pinFrame[1].toInt() and 0xFF) // '1'
+        assertEquals(0x32, pinFrame[2].toInt() and 0xFF) // '2'
+        assertEquals(0x33, pinFrame[3].toInt() and 0xFF) // '3'
+        assertEquals(0x34, pinFrame[4].toInt() and 0xFF) // '4'
+        assertEquals(0x35, pinFrame[5].toInt() and 0xFF) // '5'
+        assertEquals(0x36, pinFrame[6].toInt() and 0xFF) // '6'
         assertTrue(proto.hasValidCrc(pinFrame))
 
-        // Set Time (50)
-        val timeFrame = proto.encodeSetTimeFrame(
-            hour24 = 14,
-            minute = 35,
-            second = 20,
-            dayOfMonth = 23,
-            month1To12 = 12,
-            yearFull = 2026
-        )
-        assertEquals(20, timeFrame.size)
-        assertEquals(0x50, timeFrame[0].toInt() and 0xFF)
-        assertEquals(14, timeFrame[1].toInt() and 0xFF)
-        assertEquals(35, timeFrame[2].toInt() and 0xFF)
-        assertEquals(26, timeFrame[6].toInt() and 0xFF)
-        assertTrue(proto.hasValidCrc(timeFrame))
+        // Set Time (0x50) — inverted format flag (0 = 24h, 1 = 12h)
+        val time24 = proto.encodeSetTimeFrame(hour24 = 14, minute = 35, is24h = true)
+        assertEquals(20, time24.size)
+        assertEquals(0x50, time24[0].toInt() and 0xFF)
+        assertEquals(14, time24[1].toInt() and 0xFF)
+        assertEquals(35, time24[2].toInt() and 0xFF)
+        assertEquals(0x00, time24[3].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(time24))
 
-        // Navigation Update (10 11)
+        val time12 = proto.encodeSetTimeFrame(hour24 = 14, minute = 35, is24h = false)
+        assertEquals(0x01, time12[3].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(time12))
+
+        // Distance encoding & approach intensity
+        assertEquals(Triple(0x00.toByte(), 0xC8.toByte(), 0x01.toByte()), proto.encodeDistance(200))
+        assertEquals(Triple(0x00.toByte(), 0x0F.toByte(), 0x02.toByte()), proto.encodeDistance(1500))
+        assertEquals(Triple(0x00.toByte(), 0x64.toByte(), 0x02.toByte()), proto.encodeDistance(10000))
+        assertEquals(0x50, proto.calcIntensity(10, nightMode = false))
+        assertEquals(0x31, proto.calcIntensity(40, nightMode = true))
+        assertEquals(0x00, proto.calcIntensity(120, nightMode = false))
+
+        // Navigation Update (sendManeuverToTripper layout: maneuver byte at [2])
         val navFrame = proto.encodeNavFrame(
             state = PodDisplayState(
                 podMode = PodMode.NAVIGATION,
@@ -676,34 +699,131 @@ class ExampleUnitTest {
                 roundaboutExit = 2,
                 distanceToTurnMeters = 450.0,
                 remainingDistanceMeters = 12_300.0,
-                etaMinutes = 18,
-                speedLimitKph = 60
+                etaMinutes = 75
             ),
             useImperial = false,
             etaMode = EtaDisplayMode.TIME_AND_DISTANCE,
-            nightMode = NightDisplayMode.STEALTH_NIGHT
+            nightMode = NightDisplayMode.DAYLIGHT
         )
         assertEquals(20, navFrame.size)
         assertEquals(0x10, navFrame[0].toInt() and 0xFF)
         assertEquals(0x11, navFrame[1].toInt() and 0xFF)
-        assertEquals(0x01, navFrame[2].toInt() and 0xFF) // Active nav screen
+        assertEquals(0x20, navFrame[2].toInt() and 0xFF) // RIGHT
+        assertEquals(0x01, navFrame[3].toInt() and 0xFF) // 450 = 0x01C2
+        assertEquals(0xC2, navFrame[4].toInt() and 0xFF)
+        assertEquals(0x01, navFrame[5].toInt() and 0xFF) // <1000m scale
+        assertEquals(0x00, navFrame[6].toInt() and 0xFF) // >95m, day
+        assertEquals(0x0C, navFrame[7].toInt() and 0xFF) // roundabout exit 2 = 0x0A + 2
+        assertEquals(0xFF, navFrame[8].toInt() and 0xFF)
+        assertEquals(0xFF, navFrame[9].toInt() and 0xFF)
+        assertEquals(0x41, navFrame[10].toInt() and 0xFF) // ROAD_STREET
+        assertEquals(1, navFrame[11].toInt() and 0xFF) // 75m = 1h 15m
+        assertEquals(15, navFrame[12].toInt() and 0xFF)
+        assertEquals(0x01, navFrame[13].toInt() and 0xFF)
         assertTrue(proto.hasValidCrc(navFrame))
+
+        // Arrival time mode (24h and 12h PM +0x40 / AM +0x80)
+        val arrPm12 = proto.encodeNavFrame(
+            state = PodDisplayState(
+                podMode = PodMode.NAVIGATION,
+                isNavigating = true,
+                primaryManeuver = ManeuverType.LEFT,
+                nextManeuver = null,
+                distanceToTurnMeters = 1500.0,
+                etaMinutes = 20
+            ),
+            useImperial = false,
+            etaMode = EtaDisplayMode.ARRIVAL_TIME_ONLY,
+            nightMode = NightDisplayMode.DAYLIGHT,
+            use24HourClock = false,
+            arrivalHour24 = 15,
+            arrivalMinute = 42
+        )
+        assertEquals(0x18, arrPm12[2].toInt() and 0xFF) // LEFT
+        assertEquals(0x02, arrPm12[5].toInt() and 0xFF) // >=1000m scale
+        assertEquals(0xFF, arrPm12[7].toInt() and 0xFF) // no next maneuver
+        assertEquals(3 + 0x40, arrPm12[11].toInt() and 0xFF) // 3 PM
+        assertEquals(42, arrPm12[12].toInt() and 0xFF)
+        assertEquals(0x01, arrPm12[13].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(arrPm12))
+
+        // Compass smali non-clockwise sector table
+        val expectedSectors = listOf(0x10, 0x50, 0x20, 0x70, 0x40, 0x80, 0x30, 0x60)
+        expectedSectors.forEachIndexed { idx, expected ->
+            assertEquals(expected, proto.bearingToDirection(idx * 45f))
+        }
+        val compass = proto.encodeCompassFrame(bearingDegrees = 0f, nightMode = true)
+        assertEquals(0x41, compass[2].toInt() and 0xFF)
+        assertEquals(0x01, compass[6].toInt() and 0xFF)
+        assertEquals(0x10, compass[14].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(compass))
 
         // Corrupted CRC rejected
         val corrupted = navFrame.copyOf()
         corrupted[19] = (corrupted[19].toInt() xor 0xFF).toByte()
         assertFalse(proto.hasValidCrc(corrupted))
 
-        // Response parsing
-        val ack = proto.parsePodResponse(byteArrayOf(0x10, 0x00))
-        assertTrue(ack is com.example.data.ble.TripperReDispProtocol.PodResponse.NavAck)
+        // Response parsing (all real opcodes)
+        assertTrue(proto.parsePodResponse(byteArrayOf(0x02, 0x01)) is com.example.data.ble.TripperReDispProtocol.PodResponse.Nack)
+        assertTrue(proto.parsePodResponse(byteArrayOf(0x10, 0x00)) is com.example.data.ble.TripperReDispProtocol.PodResponse.NavAck)
+        assertTrue(proto.parsePodResponse(byteArrayOf(0x21, 0x01)) is com.example.data.ble.TripperReDispProtocol.PodResponse.SessionEvent)
+        assertTrue(proto.parsePodResponse(byteArrayOf(0x50, 0x01)) is com.example.data.ble.TripperReDispProtocol.PodResponse.TimeAck)
 
-        val fw = proto.parsePodResponse(byteArrayOf(0x03, 12, 10, 0))
+        // OS_VERSION BCD nibbles (0x12 0x10 -> "12.10", 0x01 0x03 -> "1.3")
+        val fw = proto.parsePodResponse(byteArrayOf(0x03, 0x12, 0x10, 0x00))
         assertTrue(fw is com.example.data.ble.TripperReDispProtocol.PodResponse.FirmwareInfo)
-        assertEquals("12.10.0", (fw as com.example.data.ble.TripperReDispProtocol.PodResponse.FirmwareInfo).versionHint)
+        assertEquals("12.10", (fw as com.example.data.ble.TripperReDispProtocol.PodResponse.FirmwareInfo).versionHint)
+        val fw13 = proto.parsePodResponse(byteArrayOf(0x03, 0x01, 0x03))
+        assertEquals("1.3", (fw13 as com.example.data.ble.TripperReDispProtocol.PodResponse.FirmwareInfo).versionHint)
 
-        val pairEvt = proto.parsePodResponse(byteArrayOf(0x21, 0x01))
-        assertTrue(pairEvt is com.example.data.ble.TripperReDispProtocol.PodResponse.PairingEvent)
-        assertEquals(0x21, (pairEvt as com.example.data.ble.TripperReDispProtocol.PodResponse.PairingEvent).opcode)
+        // AUTH accept & reject
+        val authOk = proto.parsePodResponse(byteArrayOf(0x20, 0x01))
+        assertTrue(authOk is com.example.data.ble.TripperReDispProtocol.PodResponse.Auth)
+        assertTrue((authOk as com.example.data.ble.TripperReDispProtocol.PodResponse.Auth).accepted)
+        val authFail = proto.parsePodResponse(byteArrayOf(0x20, 0x00))
+        assertTrue(authFail is com.example.data.ble.TripperReDispProtocol.PodResponse.Auth)
+        assertFalse((authFail as com.example.data.ble.TripperReDispProtocol.PodResponse.Auth).accepted)
+
+        // SERIAL ASCII bytes 1..7
+        val serial = proto.parsePodResponse(byteArrayOf(0x30, 'R'.code.toByte(), 'E'.code.toByte(), '1'.code.toByte(), '2'.code.toByte(), 0x00, 0x00))
+        assertTrue(serial is com.example.data.ble.TripperReDispProtocol.PodResponse.SerialInfo)
+        assertEquals("RE12", (serial as com.example.data.ble.TripperReDispProtocol.PodResponse.SerialInfo).serial)
+
+        // Call-icon keepalive (0x40 0x05)
+        val callKeepalive = proto.encodeCallIconKeepaliveFrame()
+        assertEquals(20, callKeepalive.size)
+        assertEquals(0x40, callKeepalive[0].toInt() and 0xFF)
+        assertEquals(0x05, callKeepalive[1].toInt() and 0xFF)
+        assertTrue(proto.hasValidCrc(callKeepalive))
+        assertEquals(toHexCompact(callKeepalive), toHexCompact(proto.encodeCallerAlertFrame("Amit Sharma", isActive = true)))
+        assertEquals(toHexCompact(stopNav), toHexCompact(proto.encodeCallerAlertFrame("Amit Sharma", isActive = false)))
+    }
+
+    @Test
+    fun notificationListenerParsesExternalNavUpdates() {
+        val svc = com.example.service.TripperBridgeNotificationService
+        val update = svc.parseExternalNavText(
+            source = com.example.domain.model.ExternalNavSource.GOOGLE_MAPS,
+            title = "350 m · Turn right onto MG Road",
+            text = "Keep right toward Indiranagar",
+            subText = "18 min · 6.4 km"
+        )
+        assertNotNull(update)
+        assertEquals(ManeuverType.RIGHT, update!!.maneuver)
+        assertEquals(350.0, update.distanceMeters, 0.5)
+        assertEquals(18, update.etaMinutes)
+        assertEquals(6400.0, update.remainingDistanceMeters, 1.0)
+
+        assertEquals(
+            com.example.domain.model.ExternalNavSource.WAZE,
+            svc.matchExternalNavSource("com.waze")
+        )
+        assertEquals(95, svc.parseEtaMinutes("1 h 35 min"))
+        assertEquals(null, svc.parseExternalNavText(
+            com.example.domain.model.ExternalNavSource.GOOGLE_MAPS,
+            title = "Review this place",
+            text = "Share a photo",
+            subText = ""
+        ))
     }
 }

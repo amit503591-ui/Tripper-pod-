@@ -128,6 +128,12 @@ class TripperBleManager(private val appContext: Context) {
     private var isReDispSession: Boolean = false
     @Volatile
     private var lastReDispNavFrame: ByteArray? = null
+    @Volatile
+    private var lastReDispTxMs: Long = 0L
+    @Volatile
+    private var isReDispCallAlertActive: Boolean = false
+    @Volatile
+    private var use24HourClock: Boolean = true
 
     private val gattOpMutex = Mutex()
     private val writeChannel = Channel<QueuedGattWrite>(capacity = 32)
@@ -1235,6 +1241,8 @@ class TripperBleManager(private val appContext: Context) {
         reDispKeepaliveJob = null
         isReDispSession = false
         lastReDispNavFrame = null
+        lastReDispTxMs = 0L
+        isReDispCallAlertActive = false
         pendingMtuOp?.cancel()
         pendingMtuOp = null
         pendingDescriptorOp?.cancel()
@@ -1311,12 +1319,22 @@ class TripperBleManager(private val appContext: Context) {
         return true
     }
 
+    fun setUse24HourClock(enabled: Boolean) {
+        use24HourClock = enabled
+    }
+
     fun submitPodPin(pinRaw: String): Boolean {
         val frame = TripperReDispProtocol.encodePinSubmitFrame(pinRaw) ?: return false
-        val ok = writeFrame(frame, "RE_DISP · Submit PIN (0x20)")
+        val ok = writeFrame(frame, "RE_DISP · Submit PIN (0x20 ASCII)")
         if (ok) {
-            appendDiagnostic("Submitted 6-digit PIN frame (0x20) over 01FF0101")
-            _state.update { it.copy(awaitingPodPin = false) }
+            appendDiagnostic("Submitted ASCII PIN frame (0x20) over 01FF0101 — waiting for Pod AUTH reply")
+            lastReDispTxMs = System.currentTimeMillis()
+            _state.update {
+                it.copy(
+                    awaitingPodPin = false,
+                    statusMessage = "PIN sent — waiting for Tripper Pod confirmation…"
+                )
+            }
         }
         return ok
     }
@@ -1326,11 +1344,17 @@ class TripperBleManager(private val appContext: Context) {
         val ok = writeFrame(frame, "RE_DISP · Show PIN (0x21 0x01)")
         if (ok) {
             appendDiagnostic("Sent Show-PIN (21 01) over 01FF0101 — check Pod screen for 6-digit code")
-            _state.update {
-                it.copy(
-                    awaitingPodPin = true,
-                    statusMessage = "Check Tripper Pod screen for 6-digit PIN and enter it below"
-                )
+            val gatt = activeGatt
+            scope.launch {
+                delay(TripperReDispProtocol.HANDSHAKE_PIN_PROMPT_DELAY_MS)
+                if (isReDispSession && (gatt == null || activeGatt === gatt) && _state.value.isConnected) {
+                    _state.update {
+                        it.copy(
+                            awaitingPodPin = true,
+                            statusMessage = "Check Tripper Pod screen for 6-digit PIN and enter it below"
+                        )
+                    }
+                }
             }
         }
         return ok
@@ -1346,11 +1370,18 @@ class TripperBleManager(private val appContext: Context) {
         etaMode: EtaDisplayMode,
         nightMode: NightDisplayMode,
         isPhoneLowBattery: Boolean = false,
-        use24HourClock: Boolean = true
+        use24HourClock: Boolean = this.use24HourClock
     ): Boolean {
         if (isReDispSession) {
-            val payload = TripperReDispProtocol.encodeNavFrame(displayState, useImperial, etaMode, nightMode)
+            val payload = TripperReDispProtocol.encodeNavFrame(
+                state = displayState,
+                useImperial = useImperial,
+                etaMode = etaMode,
+                nightMode = nightMode,
+                use24HourClock = use24HourClock
+            )
             lastReDispNavFrame = payload
+            lastReDispTxMs = System.currentTimeMillis()
             val label = "RE_DISP NAV · ${displayState.primaryManeuver.shortLabel} (${displayState.distanceToTurnMeters.toInt()}m)"
             return writeFrame(payload, label)
         }
@@ -1375,6 +1406,14 @@ class TripperBleManager(private val appContext: Context) {
         speedLimitKph: Int?,
         nightMode: NightDisplayMode
     ): Boolean {
+        if (isReDispSession) {
+            val isNight = nightMode == NightDisplayMode.STEALTH_NIGHT ||
+                nightMode == NightDisplayMode.COCKPIT_DARK
+            val payload = TripperReDispProtocol.encodeCompassFrame(azimuthDegrees, isNight)
+            lastReDispNavFrame = payload
+            lastReDispTxMs = System.currentTimeMillis()
+            return writeFrame(payload, "RE_DISP COMPASS · ${azimuthDegrees.toInt()}° $cardinal")
+        }
         val payload = TripperProtocolEncoder.encodeCompassFrame(
             azimuthDegrees, targetBearingDegrees, speedLimitKph, nightMode
         )
@@ -1390,14 +1429,10 @@ class TripperBleManager(private val appContext: Context) {
     ): Boolean {
         gattServerManager.notifyCurrentTime(activeTargetAddress)
         if (isReDispSession) {
-            val cal = java.util.Calendar.getInstance()
             val payload = TripperReDispProtocol.encodeSetTimeFrame(
                 hour24 = hour24,
                 minute = minute,
-                second = second,
-                dayOfMonth = cal.get(java.util.Calendar.DAY_OF_MONTH),
-                month1To12 = cal.get(java.util.Calendar.MONTH) + 1,
-                yearFull = cal.get(java.util.Calendar.YEAR)
+                is24h = use24HourClock
             )
             return writeFrame(payload, "RE_DISP CLOCK · %02d:%02d (0x50)".format(hour24, minute))
         }
@@ -1415,6 +1450,17 @@ class TripperBleManager(private val appContext: Context) {
     }
 
     fun sendCallAlertFrame(callerName: String, isActive: Boolean): Boolean {
+        if (isReDispSession) {
+            isReDispCallAlertActive = isActive
+            lastReDispTxMs = System.currentTimeMillis()
+            return if (isActive) {
+                val payload = TripperReDispProtocol.encodeCallIconKeepaliveFrame()
+                writeFrame(payload, "RE_DISP CALL ICON · $callerName (0x40 0x05)")
+            } else {
+                val restore = lastReDispNavFrame ?: TripperReDispProtocol.encodeStopNavFrame()
+                writeFrame(restore, "RE_DISP CALL · Cleared")
+            }
+        }
         val payload = TripperProtocolEncoder.encodeCallAlertFrame(callerName, isActive)
         val label = if (isActive) "CALL HUD · $callerName" else "CALL HUD · Cleared"
         return writeFrame(payload, label)
@@ -1423,7 +1469,9 @@ class TripperBleManager(private val appContext: Context) {
     fun sendClearFrame(): Boolean {
         if (isReDispSession) {
             lastReDispNavFrame = null
-            return writeFrame(TripperReDispProtocol.encodeCloseOrResumeFrame(), "RE_DISP · Close/Resume (0x21 0x00)")
+            isReDispCallAlertActive = false
+            lastReDispTxMs = System.currentTimeMillis()
+            return writeFrame(TripperReDispProtocol.encodeStopNavFrame(), "RE_DISP · Stop Nav (PKT_STOP_NAV)")
         }
         val payload = TripperProtocolEncoder.encodeClearFrame()
         return writeFrame(payload, "STANDBY · Clear Nav")
@@ -1449,12 +1497,19 @@ class TripperBleManager(private val appContext: Context) {
     ) {
         gattOpMutex.withLock {
             if (activeGatt !== gatt || !_state.value.isConnected || !hasBleScanPermissions()) return
+            val supportsWriteWithResp =
+                (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
             val supportsNoResp =
                 (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-            val writeType = if (supportsNoResp) {
-                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            val useWriteWithResp = if (isReDispSession) {
+                supportsWriteWithResp
             } else {
+                !supportsNoResp
+            }
+            val writeType = if (useWriteWithResp) {
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            } else {
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             }
 
             // Split payloads that exceed the negotiated ATT ceiling so writes never truncate at MTU 23
@@ -1482,11 +1537,14 @@ class TripperBleManager(private val appContext: Context) {
                 }
                 try {
                     if (initiated) {
-                        if (supportsNoResp) {
-                            // Brief pacing interval prevents buffer overflow on embedded BLE UART chips
-                            delay(35L)
-                        } else {
+                        if (useWriteWithResp) {
                             withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
+                            if (isReDispSession) {
+                                delay(TripperReDispProtocol.WRITE_DELAY_MS)
+                            }
+                        } else {
+                            // Pacing prevents buffer overflow on embedded BLE UART chips
+                            delay(if (isReDispSession) TripperReDispProtocol.WRITE_DELAY_MS else 35L)
                         }
                     } else {
                         break
@@ -2198,34 +2256,15 @@ class TripperBleManager(private val appContext: Context) {
             //     - Known pod: send PKT_CLOSE (21 00), set time (50), ping firmware (03 ×2)
             //     - Start 1-second keepalive timer repeating the last nav packet when idle
             if (isReDispSession && activeGatt === gatt && txCharacteristic != null) {
+                writeFrame(TripperReDispProtocol.encodeLoadingScreenFrame(), "RE_DISP · Loading Screen")
                 val addr = activeTargetAddress.orEmpty()
                 val isKnown = savedAddress.isNotBlank() && addr.equals(savedAddress, ignoreCase = true)
                 val curBondState = try { gatt.device.bondState } catch (_: Exception) { BluetoothDevice.BOND_NONE }
-                delay(200L)
+                delay(TripperReDispProtocol.HANDSHAKE_POST_CCCD_DELAY_MS)
                 if (!isKnown || curBondState != BluetoothDevice.BOND_BONDED) {
                     requestShowPin()
                 } else {
-                    writeFrame(TripperReDispProtocol.encodeCloseOrResumeFrame(), "RE_DISP · Close/Resume (0x21 0x00)")
-                    delay(180L)
-                    val cal = java.util.Calendar.getInstance()
-                    writeFrame(
-                        TripperReDispProtocol.encodeSetTimeFrame(
-                            hour24 = cal.get(java.util.Calendar.HOUR_OF_DAY),
-                            minute = cal.get(java.util.Calendar.MINUTE),
-                            second = cal.get(java.util.Calendar.SECOND),
-                            dayOfMonth = cal.get(java.util.Calendar.DAY_OF_MONTH),
-                            month1To12 = cal.get(java.util.Calendar.MONTH) + 1,
-                            yearFull = cal.get(java.util.Calendar.YEAR)
-                        ),
-                        "RE_DISP · Set Time (0x50)"
-                    )
-                    delay(180L)
-                    writeFrame(TripperReDispProtocol.encodePingFirmwareFrame(), "RE_DISP · Ping FW #1 (0x03)")
-                    delay(180L)
-                    writeFrame(TripperReDispProtocol.encodePingFirmwareFrame(), "RE_DISP · Ping FW #2 (0x03)")
-                    _state.update {
-                        it.copy(statusMessage = "Synced with RE_DISP Tripper Pod")
-                    }
+                    runReDispReadySequence(gatt, includeClose = true)
                 }
                 startReDispKeepalive(gatt)
             }
@@ -2247,11 +2286,12 @@ class TripperBleManager(private val appContext: Context) {
                 }
             }
 
-            // 4. Safe unbonded read-only / CCCD auth probe: on some RE_DISP firmware builds (e.g., v12.10),
-            //    the 6-digit PIN only appears when the phone subscribes to a vendor notify/indicate
-            //    characteristic or reads a protected vendor attribute (never writes arbitrary bytes).
+            // 4. Safe unbonded read-only / CCCD auth probe ONLY for non-RE_DISP legacy pods.
+            //    Native RE_DISP pods handle pairing cleanly via 0x21 0x01 / 0x20 on 01FF0101;
+            //    probing other vendor chars right after 21 01 can interrupt the 6-digit PIN dialog.
             val curBond = try { gatt.device.bondState } catch (_: Exception) { BluetoothDevice.BOND_NONE }
-            if (curBond == BluetoothDevice.BOND_NONE &&
+            if (!isReDispSession &&
+                curBond == BluetoothDevice.BOND_NONE &&
                 !authProbeDoneThisSession &&
                 isLikelyTripperName(activeTargetName) &&
                 activeGatt === gatt &&
@@ -2352,16 +2392,55 @@ class TripperBleManager(private val appContext: Context) {
         )
     }
 
+    private suspend fun runReDispReadySequence(gatt: BluetoothGatt, includeClose: Boolean = true) {
+        if (!isReDispSession || activeGatt !== gatt || !_state.value.isConnected) return
+        if (includeClose) {
+            writeFrame(TripperReDispProtocol.encodeCloseOrResumeFrame(), "RE_DISP · Close/Resume (0x21 0x00)")
+            delay(TripperReDispProtocol.HANDSHAKE_AFTER_CLOSE_DELAY_MS)
+            if (activeGatt !== gatt || !_state.value.isConnected) return
+        }
+        val cal = java.util.Calendar.getInstance()
+        writeFrame(
+            TripperReDispProtocol.encodeSetTimeFrame(
+                hour24 = cal.get(java.util.Calendar.HOUR_OF_DAY),
+                minute = cal.get(java.util.Calendar.MINUTE),
+                is24h = use24HourClock
+            ),
+            "RE_DISP · Set Time (0x50)"
+        )
+        delay(TripperReDispProtocol.HANDSHAKE_AFTER_TIME_DELAY_MS)
+        if (activeGatt !== gatt || !_state.value.isConnected) return
+        writeFrame(TripperReDispProtocol.encodePingFirmwareFrame(), "RE_DISP · Ping FW #1 (0x03)")
+        delay(TripperReDispProtocol.WRITE_DELAY_MS)
+        if (activeGatt !== gatt || !_state.value.isConnected) return
+        writeFrame(TripperReDispProtocol.encodePingFirmwareFrame(), "RE_DISP · Ping FW #2 (0x03)")
+        delay(TripperReDispProtocol.HANDSHAKE_AFTER_PING_DELAY_MS)
+        if (activeGatt !== gatt || !_state.value.isConnected) return
+        lastReDispTxMs = System.currentTimeMillis()
+        _state.update {
+            it.copy(statusMessage = "Synced with RE_DISP Tripper Pod")
+        }
+    }
+
     private fun startReDispKeepalive(gatt: BluetoothGatt) {
         reDispKeepaliveJob?.cancel()
         reDispKeepaliveJob = scope.launch {
             while (isReDispSession && activeGatt === gatt && _state.value.isConnected) {
                 delay(TripperReDispProtocol.KEEPALIVE_INTERVAL_MS)
-                val frame = lastReDispNavFrame ?: continue
-                if (activeGatt === gatt && _state.value.isConnected && hasBleScanPermissions()) {
-                    val char = txCharacteristic ?: continue
-                    writeChannel.trySend(QueuedGattWrite(gatt, char, frame))
+                if (activeGatt !== gatt || !_state.value.isConnected || !hasBleScanPermissions()) continue
+                val char = txCharacteristic ?: continue
+                if (isReDispCallAlertActive) {
+                    lastReDispTxMs = System.currentTimeMillis()
+                    writeChannel.trySend(
+                        QueuedGattWrite(gatt, char, TripperReDispProtocol.encodeCallIconKeepaliveFrame())
+                    )
+                    continue
                 }
+                val elapsed = System.currentTimeMillis() - lastReDispTxMs
+                if (elapsed < TripperReDispProtocol.KEEPALIVE_INTERVAL_MS - 150L) continue
+                val frame = lastReDispNavFrame ?: continue
+                lastReDispTxMs = System.currentTimeMillis()
+                writeChannel.trySend(QueuedGattWrite(gatt, char, frame))
             }
         }
     }
@@ -2371,11 +2450,15 @@ class TripperBleManager(private val appContext: Context) {
             val parsed = TripperReDispProtocol.parsePodResponse(value)
             if (parsed != null) {
                 when (parsed) {
+                    is TripperReDispProtocol.PodResponse.Nack -> {
+                        appendDiagnostic("RE_DISP NACK (0x02): command rejected [${parsed.rawHex}]", isError = true)
+                        _state.update { it.copy(lastPodAckHex = "0x02 NACK (${parsed.rawHex.take(11)})") }
+                    }
                     is TripperReDispProtocol.PodResponse.NavAck -> {
                         _state.update { it.copy(lastPodAckHex = "0x10 ACK (${parsed.rawHex.take(11)})") }
                     }
                     is TripperReDispProtocol.PodResponse.FirmwareInfo -> {
-                        appendDiagnostic("RE_DISP FW reply (0x03): ${parsed.versionHint} [${parsed.rawHex}]")
+                        appendDiagnostic("RE_DISP OS_VERSION (0x03): ${parsed.versionHint} [${parsed.rawHex}]")
                         _state.update {
                             it.copy(
                                 podFirmwareRevision = parsed.versionHint,
@@ -2383,9 +2466,48 @@ class TripperBleManager(private val appContext: Context) {
                             )
                         }
                     }
-                    is TripperReDispProtocol.PodResponse.PairingEvent -> {
-                        appendDiagnostic("RE_DISP Pairing event (0x${"%02X".format(parsed.opcode)}): [${parsed.rawHex}]")
+                    is TripperReDispProtocol.PodResponse.Auth -> {
+                        if (parsed.accepted) {
+                            appendDiagnostic("RE_DISP AUTH accepted (0x20 0x01)")
+                            val addr = activeTargetAddress.orEmpty()
+                            if (addr.isNotBlank()) {
+                                savedAddress = addr
+                            }
+                            _state.update {
+                                it.copy(
+                                    awaitingPodPin = false,
+                                    lastPodAckHex = "0x20 AUTH OK",
+                                    statusMessage = "PIN accepted — syncing Tripper Pod…"
+                                )
+                            }
+                            activeGatt?.let { gatt ->
+                                scope.launch { runReDispReadySequence(gatt, includeClose = false) }
+                            }
+                        } else {
+                            appendDiagnostic(
+                                "RE_DISP AUTH rejected (0x20 0x${"%02X".format(parsed.statusByte)})",
+                                isError = true
+                            )
+                            _state.update {
+                                it.copy(
+                                    awaitingPodPin = true,
+                                    lastPodAckHex = "0x20 AUTH REJECTED",
+                                    statusMessage = "PIN rejected by Tripper Pod — check the 6-digit code and retry"
+                                )
+                            }
+                        }
+                    }
+                    is TripperReDispProtocol.PodResponse.SessionEvent -> {
+                        appendDiagnostic("RE_DISP SESSION (0x21): [${parsed.rawHex}]")
                         _state.update { it.copy(lastPodAckHex = parsed.rawHex) }
+                    }
+                    is TripperReDispProtocol.PodResponse.SerialInfo -> {
+                        appendDiagnostic("RE_DISP SERIAL (0x30): ${parsed.serial} [${parsed.rawHex}]")
+                        _state.update { it.copy(lastPodAckHex = "0x30 ${parsed.serial}") }
+                    }
+                    is TripperReDispProtocol.PodResponse.TimeAck -> {
+                        appendDiagnostic("RE_DISP TIME_ACK (0x50): OK [${parsed.rawHex}]")
+                        _state.update { it.copy(lastPodAckHex = "0x50 TIME_ACK") }
                     }
                     is TripperReDispProtocol.PodResponse.Unknown -> {
                         appendDiagnostic("RE_DISP RX (0x${"%02X".format(parsed.opcode)}): [${parsed.rawHex}]")

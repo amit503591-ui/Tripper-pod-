@@ -57,6 +57,7 @@ import com.example.domain.model.SavedPlaceSlot
 import com.example.domain.model.SpeedLimitInfo
 import com.example.domain.model.TripHistoryRecord
 import com.example.domain.model.TripperPreferences
+import com.example.service.TripperBridgeNotificationService
 import com.example.service.TripperSyncService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -114,6 +115,10 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     val compassTelemetry: StateFlow<CompassTelemetry> = compassManager.telemetry
     val incomingCall: StateFlow<IncomingCallHud?> = TripperBridgeBus.incomingCall
     val nowPlaying: StateFlow<NowPlayingHud> = TripperBridgeBus.nowPlaying
+    private val _isNotificationAccessEnabled = MutableStateFlow(
+        TripperBridgeNotificationService.isNotificationAccessEnabled(appContext)
+    )
+    val isNotificationAccessEnabled: StateFlow<Boolean> = _isNotificationAccessEnabled.asStateFlow()
 
     val preferences: StateFlow<TripperPreferences> = prefsRepo.preferencesFlow.stateIn(
         scope = viewModelScope,
@@ -204,6 +209,8 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         observeBleConnections()
         observeGpsUpdates()
         observeCompassUpdates()
+        observeIncomingCalls()
+        observeExternalNav()
         loadCachedOfflineRouteSummary()
         startClockHeartbeat()
 
@@ -232,6 +239,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             preferences.collect { prefs ->
                 bleManager.updateCustomUuids(prefs.customServiceUuid, prefs.customTxCharacteristicUuid)
                 bleManager.setShowAllDevices(prefs.showAllBleDevices)
+                bleManager.setUse24HourClock(prefs.use24HourClock)
                 bleManager.configureAutoReconnect(
                     enabled = prefs.autoReconnectOnIgnition,
                     podAddress = prefs.savedPodAddress,
@@ -305,6 +313,77 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 wasConnected = state.isConnected
+            }
+        }
+    }
+
+    private fun observeIncomingCalls() {
+        viewModelScope.launch {
+            var lastActiveCaller: String? = null
+            incomingCall.collect { call ->
+                if (!bleState.value.isConnected || !preferences.value.showCallOverlay) {
+                    lastActiveCaller = null
+                    return@collect
+                }
+                if (call != null && call.callerName.isNotBlank()) {
+                    if (call.callerName != lastActiveCaller) {
+                        lastActiveCaller = call.callerName
+                        bleManager.sendCallAlertFrame(call.callerName, isActive = true)
+                    }
+                } else if (lastActiveCaller != null) {
+                    lastActiveCaller = null
+                    bleManager.sendCallAlertFrame("", isActive = false)
+                    if (_podDisplay.value.isNavigating) {
+                        pushNavigationFrameThrottled(force = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeExternalNav() {
+        viewModelScope.launch {
+            var mirroringExternal = false
+            TripperBridgeBus.externalNav.collect { ext ->
+                if (!preferences.value.externalBridgeEnabled || _activeRoute.value != null) {
+                    return@collect
+                }
+                if (ext != null) {
+                    mirroringExternal = true
+                    _podDisplay.update { cur ->
+                        cur.copy(
+                            podMode = PodMode.NAVIGATION,
+                            navSource = ext.source,
+                            isNavigating = true,
+                            isArrived = ext.maneuver == ManeuverType.ARRIVE,
+                            primaryManeuver = ext.maneuver,
+                            distanceToTurnMeters = ext.distanceMeters,
+                            distanceLabelOverride = ext.distanceText.takeIf { it.isNotBlank() },
+                            roadName = ext.roadName,
+                            instruction = ext.instruction,
+                            remainingDistanceMeters = ext.remainingDistanceMeters,
+                            etaMinutes = ext.etaMinutes
+                        )
+                    }
+                    if (bleState.value.isConnected) {
+                        pushNavigationFrameThrottled(force = true)
+                    }
+                } else if (mirroringExternal) {
+                    mirroringExternal = false
+                    _podDisplay.update { cur ->
+                        cur.copy(
+                            podMode = PodMode.CLOCK,
+                            navSource = ExternalNavSource.BUILT_IN,
+                            isNavigating = false,
+                            isArrived = false,
+                            distanceLabelOverride = null,
+                            instruction = "Ready to Ride"
+                        )
+                    }
+                    if (bleState.value.isConnected) {
+                        bleManager.sendClearFrame()
+                    }
+                }
             }
         }
     }
@@ -557,6 +636,8 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         bleManager.refreshAdapterStatus()
         _isDeviceOnline.value = checkNetworkOnline()
         _permissionState.value = computePermissionState()
+        _isNotificationAccessEnabled.value =
+            TripperBridgeNotificationService.isNotificationAccessEnabled(appContext)
         if (locationTracker.hasLocationPermission()) {
             locationTracker.startTracking(highFrequency = _activeRoute.value != null)
         }
@@ -566,6 +647,18 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
         bleManager.refreshAdapterStatus()
         _isDeviceOnline.value = checkNetworkOnline()
         _permissionState.value = computePermissionState()
+        _isNotificationAccessEnabled.value =
+            TripperBridgeNotificationService.isNotificationAccessEnabled(appContext)
+    }
+
+    fun openNotificationAccessSettings() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(intent)
+        }.onFailure {
+            openAppDetailsSettings()
+        }
     }
 
     private fun computePermissionState(): DevicePermissionState {
@@ -700,7 +793,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
                 _appUpdateState.update {
                     it.copy(
                         status = AppUpdateStatus.Error(
-                            "Enter a valid GitHub repository as owner/repo (e.g. amit503591-ui/Tripper-pod-)."
+                            "Update check is unavailable right now. Please try again later."
                         )
                     )
                 }
@@ -1674,7 +1767,30 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
             prefsRepo.setEtaDisplayMode(mode)
             val prefs = preferences.value
             bleManager.sendThemeConfigFrame(prefs.clockTheme, prefs.nightDisplayMode, mode)
+            if (_podDisplay.value.isNavigating) {
+                pushNavigationFrameThrottled(force = true)
+            }
         }
+    }
+
+    fun cycleEtaDisplayMode() {
+        val all = EtaDisplayMode.entries
+        val current = preferences.value.etaDisplayMode
+        val next = all[(all.indexOf(current) + 1) % all.size]
+        setEtaDisplayMode(next)
+        postNotice("ETA format: ${next.displayName}")
+    }
+
+    fun sendTestCallerAlert(callerName: String = "Rider Call") {
+        if (!preferences.value.showCallOverlay) {
+            postNotice("Enable Show caller name on Pod first")
+            return
+        }
+        val ok = bleManager.sendCallAlertFrame(callerName, isActive = true)
+        postNotice(
+            if (ok) "Sent call icon (0x40 0x05) to Tripper Pod for \"$callerName\""
+            else "Connect your Tripper Pod to test call alerts"
+        )
     }
 
     fun setNightDisplayMode(mode: NightDisplayMode) {
@@ -1728,6 +1844,7 @@ class TripperViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setUse24HourClock(enabled: Boolean) {
+        bleManager.setUse24HourClock(enabled)
         viewModelScope.launch { prefsRepo.setUse24HourClock(enabled) }
     }
 

@@ -68,33 +68,11 @@ import com.example.ui.theme.BrassMid
 import com.example.ui.theme.ChromeDark
 import com.example.ui.theme.ChromeLight
 import com.example.ui.theme.ChromeMid
-import com.example.ui.theme.CopperAmber
-import com.example.ui.theme.CrimsonBezelDark
-import com.example.ui.theme.CrimsonBezelLight
-import com.example.ui.theme.DesertDark
-import com.example.ui.theme.DesertLight
-import com.example.ui.theme.DesertMid
-import com.example.ui.theme.DesertOchre
+import com.example.ui.theme.DialAmber
+import com.example.ui.theme.DialMint
 import com.example.ui.theme.GaugeIvory
-import com.example.ui.theme.HimalayanCyan
-import com.example.ui.theme.HimalayanDark
-import com.example.ui.theme.HimalayanLight
-import com.example.ui.theme.HimalayanMid
-import com.example.ui.theme.HunterDark
-import com.example.ui.theme.HunterLight
-import com.example.ui.theme.HunterMid
-import com.example.ui.theme.HunterNeon
-import com.example.ui.theme.InterceptorDark
-import com.example.ui.theme.InterceptorGold
-import com.example.ui.theme.InterceptorLight
-import com.example.ui.theme.InterceptorMid
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.PodMint
-import com.example.ui.theme.RacingCreamGold
-import com.example.ui.theme.RacingGreenDark
-import com.example.ui.theme.RacingGreenLight
-import com.example.ui.theme.RacingGreenMid
 import com.example.ui.theme.SignalCrimson
 import com.example.ui.theme.SteelDim
 import com.example.ui.theme.SteelMuted
@@ -104,47 +82,26 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Precision 1:1 circular mirror of the Royal Enfield Tripper Pod OLED instrument gauge.
- * Supports:
- *  - Turn-by-Turn Navigation Mode (Built-in / Google Maps / Mappls / Waze, customizable ETA)
- *  - Direction-Only Compass Mode (live rotating compass rose + glowing directional needle)
- *  - 4 Standby Clock Themes (Heritage Analog, Digital Chrono, Aviator Dial, Stealth Night)
- *  - Live Speed Limit Sign Badge on the gauge rim
+ * Circular mirror of the Royal Enfield Tripper Pod display (single classic style).
+ * Supports Turn-by-Turn Navigation, Compass heading, and Clock standby.
  */
 @Composable
 fun TripperPodDial(
     displayState: PodDisplayState,
     isBleConnected: Boolean,
     useImperialUnits: Boolean,
-    dialTheme: PodDialTheme,
-    clockTheme: ClockTheme,
-    etaDisplayMode: EtaDisplayMode,
-    nightMode: NightDisplayMode,
-    showSpeedLimit: Boolean,
-    speedAlertEnabled: Boolean = true,
-    speedAlertToleranceKph: Int = 3,
+    dialTheme: PodDialTheme = PodDialTheme.HERITAGE_BRASS,
+    clockTheme: ClockTheme = ClockTheme.HERITAGE_ANALOG,
+    etaDisplayMode: EtaDisplayMode = EtaDisplayMode.TIME_AND_DISTANCE,
+    nightMode: NightDisplayMode = NightDisplayMode.DAYLIGHT,
+    showSpeedLimit: Boolean = false,
+    speedAlertEnabled: Boolean = false,
+    speedAlertToleranceKph: Int = 5,
     modifier: Modifier = Modifier
 ) {
-    val isStealthNight = nightMode == NightDisplayMode.STEALTH_NIGHT ||
-        (displayState.podMode == PodMode.CLOCK && clockTheme == ClockTheme.STEALTH_NIGHT)
-
-    val isOverspeeding = showSpeedLimit && speedAlertEnabled &&
-        displayState.isExceedingSpeedLimit(speedAlertToleranceKph)
-
-    val overspeedPulse = if (isOverspeeding) {
-        val pulseTransition = rememberInfiniteTransition(label = "overspeed_pulse")
-        pulseTransition.animateFloat(
-            initialValue = 0.25f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 520, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "overspeed_alpha"
-        ).value
-    } else {
-        0f
-    }
+    val isStealthNight = false
+    val isOverspeeding = false
+    val overspeedPulse = 0f
 
     val animatedProgress by animateFloatAsState(
         targetValue = if (displayState.podMode == PodMode.NAVIGATION && displayState.isNavigating) {
@@ -154,38 +111,13 @@ fun TripperPodDial(
         label = "turn_progress_arc"
     )
 
-    val bezelColors = when {
-        isStealthNight -> listOf(CrimsonBezelDark, Color(0xFF421916), Color(0xFF1A0A09), Color(0xFF421916), CrimsonBezelDark)
-        dialTheme == PodDialTheme.HERITAGE_BRASS -> listOf(BrassLight, BrassMid, BrassDark, BrassMid, BrassLight)
-        dialTheme == PodDialTheme.CLASSIC_OBSIDIAN -> listOf(ChromeLight, ChromeMid, ChromeDark, ChromeMid, ChromeLight)
-        dialTheme == PodDialTheme.NIGHT_CRIMSON -> listOf(CrimsonBezelLight, SignalCrimson, CrimsonBezelDark, SignalCrimson, CrimsonBezelLight)
-        dialTheme == PodDialTheme.HIMALAYAN_SLATE -> listOf(HimalayanLight, HimalayanMid, HimalayanDark, HimalayanMid, HimalayanLight)
-        dialTheme == PodDialTheme.INTERCEPTOR_GOLD -> listOf(InterceptorLight, InterceptorMid, InterceptorDark, InterceptorMid, InterceptorLight)
-        dialTheme == PodDialTheme.HUNTER_NEON -> listOf(HunterLight, HunterMid, HunterDark, HunterMid, HunterLight)
-        dialTheme == PodDialTheme.DESERT_SAND -> listOf(DesertLight, DesertMid, DesertDark, DesertMid, DesertLight)
-        else -> listOf(RacingGreenLight, RacingGreenMid, RacingGreenDark, RacingGreenMid, RacingGreenLight)
-    }
-
-    val dialFaceCenterColor = when {
-        isStealthNight -> Color(0xFF12090A)
-        dialTheme == PodDialTheme.BRITISH_RACING -> Color(0xFF0E1B14)
-        dialTheme == PodDialTheme.HIMALAYAN_SLATE -> Color(0xFF101B24)
-        dialTheme == PodDialTheme.DESERT_SAND -> Color(0xFF1C1712)
-        else -> Color(0xFF151A23)
-    }
+    val bezelColors = listOf(ChromeLight, ChromeMid, ChromeDark, ChromeMid, ChromeLight)
+    val dialFaceCenterColor = Color(0xFF151A23)
 
     val accentColor = when {
-        isOverspeeding -> SignalCrimson
         displayState.isOffRoute || displayState.isRerouting -> SignalCrimson
-        isStealthNight -> Color(0xFFD95B43)
-        displayState.isArrived -> PodMint
-        dialTheme == PodDialTheme.NIGHT_CRIMSON -> SignalCrimson
-        dialTheme == PodDialTheme.HIMALAYAN_SLATE -> HimalayanCyan
-        dialTheme == PodDialTheme.INTERCEPTOR_GOLD -> InterceptorGold
-        dialTheme == PodDialTheme.HUNTER_NEON -> HunterNeon
-        dialTheme == PodDialTheme.DESERT_SAND -> DesertOchre
-        dialTheme == PodDialTheme.BRITISH_RACING -> RacingCreamGold
-        else -> CopperAmber
+        displayState.isArrived -> DialMint
+        else -> DialAmber
     }
 
     val (distVal, distUnit) = NavigationRepository.formatTurnDistance(
@@ -447,7 +379,7 @@ private fun NavigationDialOverlay(
                 modifier = Modifier
                     .size(6.dp)
                     .clip(CircleShape)
-                    .background(if (isBleConnected) PodMint else SteelDim)
+                    .background(if (isBleConnected) DialMint else SteelDim)
             )
             Spacer(modifier = Modifier.width(5.dp))
             val tag = when {
@@ -463,7 +395,7 @@ private fun NavigationDialOverlay(
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 0.8.sp,
-                color = if (isBleConnected) PodMint else SteelMuted
+                color = if (isBleConnected) DialMint else SteelMuted
             )
         }
 
@@ -502,7 +434,7 @@ private fun NavigationDialOverlay(
                     fontFamily = BarlowCondensedFamily,
                     fontSize = 32.sp,
                     fontWeight = FontWeight.Bold,
-                    color = PodMint
+                    color = DialMint
                 )
             } else if (!override.isNullOrBlank()) {
                 Text(
@@ -571,7 +503,7 @@ private fun NavigationDialOverlay(
                 ManeuverArrowCanvas(
                     maneuver = nextTurn,
                     roundaboutExit = 0,
-                    tint = PodMint,
+                    tint = DialMint,
                     strokeScale = 0.65f,
                     modifier = Modifier.size(15.dp)
                 )
@@ -610,7 +542,7 @@ private fun CompassDialOverlay(
             fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.6.sp,
-            color = if (isBleConnected) PodMint else accentColor
+            color = if (isBleConnected) DialMint else accentColor
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
@@ -684,7 +616,7 @@ private fun ClockDialOverlay(
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (isBleConnected) PodMint else SteelDim
+                        color = if (isBleConnected) DialMint else SteelDim
                     )
                 }
             }
@@ -822,7 +754,7 @@ private fun ClockDialOverlay(
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 9.sp,
                     letterSpacing = 1.6.sp,
-                    color = if (isBleConnected) PodMint else accentColor
+                    color = if (isBleConnected) DialMint else accentColor
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
@@ -1168,7 +1100,7 @@ private fun DrawScope.drawTouringTelemetryRings(
     )
     // Lower seconds heartbeat arc
     drawArc(
-        color = PodMint.copy(alpha = 0.65f),
+        color = DialMint.copy(alpha = 0.65f),
         startAngle = 35f,
         sweepAngle = 110f * secondFraction.coerceAtLeast(0.05f),
         useCenter = false,
@@ -1222,7 +1154,7 @@ private fun DrawScope.drawCompassRoseDial(
 
     // Fixed forward bike heading lubber mark at 12 o'clock
     drawLine(
-        color = PodMint,
+        color = DialMint,
         start = Offset(center.x, center.y - dialRadius * 1.01f),
         end = Offset(center.x, center.y - dialRadius * 0.86f),
         strokeWidth = 3.5.dp.toPx(),
