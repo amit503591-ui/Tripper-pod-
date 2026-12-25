@@ -72,6 +72,19 @@ object BleConnectionSupport {
         return TRIPPER_NAME_HINTS.any { lower.contains(it) }
     }
 
+    /**
+     * Identifies native Royal Enfield `RE_DISP` Tripper Pods that use application-layer
+     * GATT pairing (`0x21 0x01` Show-PIN → `0x20` ASCII PIN) instead of pre-discovery
+     * OS SMP `createBond()`.
+     */
+    fun isReDispName(name: String): Boolean {
+        val lower = name.trim().lowercase()
+        return lower.contains("re_disp") || lower.contains("re-disp") || lower == "redisp"
+    }
+
+    fun shouldUseAppLayerPinPairing(name: String, isKnownReDispService: Boolean): Boolean =
+        isKnownReDispService || isReDispName(name)
+
     fun isRetryableGattError(status: Int): Boolean = status in RETRYABLE_GATT_ERRORS
 
     fun isBondingRequiredError(status: Int): Boolean = status in BONDING_REQUIRED_GATT_ERRORS

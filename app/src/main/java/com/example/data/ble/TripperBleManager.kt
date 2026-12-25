@@ -22,9 +22,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import java.io.OutputStream
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.example.domain.model.BleConnectionState
 import com.example.domain.model.BleConnectionStatus
@@ -134,6 +136,10 @@ class TripperBleManager(private val appContext: Context) {
     private var isReDispCallAlertActive: Boolean = false
     @Volatile
     private var use24HourClock: Boolean = true
+    @Volatile
+    private var forceShowPinOnReDisp: Boolean = false
+    /** Tracks MAC addresses confirmed to advertise/use the native RE_DISP GATT service (`01FF0100-…`). */
+    private val knownReDispAddresses = ConcurrentHashMap.newKeySet<String>()
 
     private val gattOpMutex = Mutex()
     private val writeChannel = Channel<QueuedGattWrite>(capacity = 32)
@@ -499,6 +505,28 @@ class TripperBleManager(private val appContext: Context) {
 
     fun isBluetoothEnabled(): Boolean = bluetoothAdapter?.isEnabled == true
 
+    /**
+     * Android 11 (API 30) and lower silently return 0 BLE scan results when system
+     * Location Services (GPS) are turned off, without emitting an error callback.
+     */
+    fun isLocationServicesEnabled(): Boolean {
+        return try {
+            val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                lm?.isLocationEnabled == true
+            } else {
+                @Suppress("DEPRECATION")
+                Settings.Secure.getInt(
+                    appContext.contentResolver,
+                    Settings.Secure.LOCATION_MODE,
+                    Settings.Secure.LOCATION_MODE_OFF
+                ) != Settings.Secure.LOCATION_MODE_OFF
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun resolveBluetoothDevice(adapter: BluetoothAdapter, address: String): BluetoothDevice? {
         val normalized = address.trim().uppercase()
@@ -620,7 +648,25 @@ class TripperBleManager(private val appContext: Context) {
     fun startScan() {
         val adapter = bluetoothAdapter
         if (adapter == null || !hasBleScanPermissions() || !adapter.isEnabled) {
+            appendDiagnostic(
+                "Cannot scan: adapter=${adapter != null} perm=${hasBleScanPermissions()} bt=${adapter?.isEnabled == true}",
+                isError = true
+            )
             refreshAdapterStatus()
+            return
+        }
+        val locationOn = isLocationServicesEnabled()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && !locationOn) {
+            appendDiagnostic(
+                "Location Services (GPS) is OFF — Android ${Build.VERSION.SDK_INT} requires Location ON for BLE scans",
+                isError = true
+            )
+            _state.update {
+                it.copy(
+                    status = BleConnectionStatus.ERROR,
+                    statusMessage = "Turn on Location (GPS) to scan for your Tripper Pod on Android ${Build.VERSION.SDK_INT}."
+                )
+            }
             return
         }
 
@@ -666,7 +712,7 @@ class TripperBleManager(private val appContext: Context) {
                         runCatching { adapter.cancelDiscovery() }
                     }
                     scanner.startScan(null, settingsBuilder.build(), leScanCallback)
-                    appendDiagnostic("Started low-latency BLE scan (20s window)")
+                    appendDiagnostic("Started low-latency BLE scan (20s, API ${Build.VERSION.SDK_INT}, loc=${if (locationOn) "ON" else "OFF"}, bt=ON)")
                     _state.update {
                         it.copy(
                             status = BleConnectionStatus.SCANNING,
@@ -748,6 +794,7 @@ class TripperBleManager(private val appContext: Context) {
     fun pairAndConnect(address: String, fallbackName: String = "Tripper Pod") {
         val adapter = bluetoothAdapter
         if (adapter == null || !hasBleScanPermissions() || !adapter.isEnabled) {
+            appendDiagnostic("Cannot pair: perm=${hasBleScanPermissions()} bt=${adapter?.isEnabled == true}", isError = true)
             refreshAdapterStatus()
             return
         }
@@ -763,9 +810,19 @@ class TripperBleManager(private val appContext: Context) {
             return
         }
 
-        if (device.bondState == BluetoothDevice.BOND_BONDED) {
-            appendDiagnostic("$fallbackName already paired — connecting directly over BLE LE")
-            connectToDevice(address, fallbackName, autoConnectOnIgnition = false)
+        val resolvedName = try {
+            device.name?.takeIf { it.isNotBlank() } ?: fallbackName
+        } catch (_: SecurityException) {
+            fallbackName
+        }
+        val isReDispTarget = BleConnectionSupport.shouldUseAppLayerPinPairing(
+            name = resolvedName,
+            isKnownReDispService = knownReDispAddresses.contains(address.uppercase())
+        ) || BleConnectionSupport.isReDispName(fallbackName)
+
+        if (!isReDispTarget && device.bondState == BluetoothDevice.BOND_BONDED) {
+            appendDiagnostic("$resolvedName already paired — connecting directly over BLE LE")
+            connectToDevice(address, resolvedName, autoConnectOnIgnition = false)
             return
         }
 
@@ -775,22 +832,32 @@ class TripperBleManager(private val appContext: Context) {
         bondWatchdogJob?.cancel()
         waitingForBondBeforeConnect = false
         waitingForBondBeforeDiscovery = false
-        requestBondOnConnected = true
-        autoBondTriedThisSession = true
         classicSppTriedThisSession = false
         pairingRequestReceivedThisSession = false
         authProbeDoneThisSession = false
         gattServerManager.ensureStarted()
 
         activeTargetAddress = address
-        activeTargetName = fallbackName
+        activeTargetName = resolvedName
         activeAutoConnectMode = false
         currentAttemptCount = 0
 
-        appendDiagnostic("Starting LE-first PIN pairing → $fallbackName ($address)")
+        if (isReDispTarget) {
+            // Native RE_DISP displays its 6-digit PIN only after GATT connect -> discoverServices
+            // -> CCCD enable on 01FF0101 -> PKT_PIN_SHOW (0x21 0x01), NOT raw OS createBond().
+            forceShowPinOnReDisp = true
+            requestBondOnConnected = false
+            autoBondTriedThisSession = false
+            appendDiagnostic("Starting RE_DISP GATT PIN pairing (discover → CCCD → 21 01) → $resolvedName ($address)")
+        } else {
+            forceShowPinOnReDisp = false
+            requestBondOnConnected = true
+            autoBondTriedThisSession = true
+            appendDiagnostic("Starting LE-first PIN pairing → $resolvedName ($address)")
+        }
         attemptGattConnect(
             address = address,
-            fallbackName = fallbackName,
+            fallbackName = resolvedName,
             autoConnectOnIgnition = false,
             attemptNumber = 1
         )
@@ -813,6 +880,7 @@ class TripperBleManager(private val appContext: Context) {
         connectJob?.cancel()
         bondWatchdogJob?.cancel()
         requestBondOnConnected = false
+        forceShowPinOnReDisp = false
         waitingForBondBeforeConnect = false
         waitingForBondBeforeDiscovery = false
         autoBondTriedThisSession = false
@@ -1240,6 +1308,7 @@ class TripperBleManager(private val appContext: Context) {
         reDispKeepaliveJob?.cancel()
         reDispKeepaliveJob = null
         isReDispSession = false
+        forceShowPinOnReDisp = false
         lastReDispNavFrame = null
         lastReDispTxMs = 0L
         isReDispCallAlertActive = false
@@ -1538,7 +1607,18 @@ class TripperBleManager(private val appContext: Context) {
                 try {
                     if (initiated) {
                         if (useWriteWithResp) {
-                            withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
+                            val writeStatus = withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
+                            if (writeStatus == null) {
+                                appendDiagnostic(
+                                    "GATT write timed out — no response from Pod after ${GATT_OP_TIMEOUT_MS}ms",
+                                    isError = true
+                                )
+                            } else if (writeStatus != BluetoothGatt.GATT_SUCCESS) {
+                                appendDiagnostic(
+                                    "GATT write failed: status=$writeStatus (${TripperProtocolEncoder.describeGattStatus(writeStatus)})",
+                                    isError = true
+                                )
+                            }
                             if (isReDispSession) {
                                 delay(TripperReDispProtocol.WRITE_DELAY_MS)
                             }
@@ -1618,7 +1698,13 @@ class TripperBleManager(private val appContext: Context) {
 
             val isBonded = try { device.bondState == BluetoothDevice.BOND_BONDED } catch (_: Exception) { false }
             val devType = try { device.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_LE }
-            val isLikelyTripper = isLikelyTripperDevice(name, serviceUuids) ||
+            val isReDispAdv = serviceUuids.any { TripperReDispProtocol.isReDispServiceUuid(it) } ||
+                BleConnectionSupport.isReDispName(name)
+            if (isReDispAdv) {
+                knownReDispAddresses.add(address.uppercase())
+            }
+            val isLikelyTripper = isReDispAdv ||
+                isLikelyTripperDevice(name, serviceUuids) ||
                 address.equals(savedAddress, ignoreCase = true)
 
             if (!showAllDevices && name.isBlank() && !isLikelyTripper && !isBonded) return
@@ -1785,15 +1871,20 @@ class TripperBleManager(private val appContext: Context) {
         // 1. If the Pod requires auth/encryption OR an unbonded Tripper Pod dropped the link,
         //    flag SMP pairing so the next LE connection immediately triggers createBond() OVER LE
         //    (never blindly calling createBond() while disconnected).
-        if (!userManuallyDisconnected &&
-            targetAddr != null &&
+        val isKnownReDisp = isReDispSession ||
+            (targetAddr != null && knownReDispAddresses.contains(targetAddr.uppercase())) ||
+            BleConnectionSupport.isReDispName(activeTargetName)
+        val shouldTriggerOsBond = if (isKnownReDisp) {
+            !autoBondTriedThisSession && BleConnectionSupport.isBondingRequiredError(statusCode)
+        } else {
             BleConnectionSupport.shouldAutoTriggerBond(
                 status = statusCode,
                 isBonded = isBonded,
                 isLikelyTripper = isLikelyTripper,
                 alreadyTriedBond = autoBondTriedThisSession
             )
-        ) {
+        }
+        if (!userManuallyDisconnected && targetAddr != null && shouldTriggerOsBond) {
             appendDiagnostic("GATT $statusCode on ${if (isBonded) "bonded" else "unpaired"} Pod — reconnecting over LE to trigger 6-digit PIN")
             autoBondTriedThisSession = true
             requestBondOnConnected = true
@@ -2211,6 +2302,48 @@ class TripperBleManager(private val appContext: Context) {
             delay(350L)
             if (activeGatt !== gatt || !_state.value.isConnected) return@launch
 
+            if (isReDispSession) {
+                // Native RE_DISP uses fixed 20-byte frames (fits inside default MTU 23).
+                // Enable CCCD on 01FF0101 IMMEDIATELY before any optional MTU/priority/battery
+                // requests so older Android 11 stacks (e.g. realme RMX2180) and RE_DISP never stall.
+                val notifyChar = telemetryNotifyCharacteristic ?: txCharacteristic
+                if (notifyChar != null && hasBleScanPermissions() && activeGatt === gatt) {
+                    var notifyStatus = enableNotificationsSuspendingWithStatus(gatt, notifyChar)
+                    if (notifyStatus != BluetoothGatt.GATT_SUCCESS && notifyStatus != -1) {
+                        appendDiagnostic(
+                            "RE_DISP 01FF0101 CCCD attempt 1 failed (status=$notifyStatus) — retrying…",
+                            isError = true
+                        )
+                        delay(250L)
+                        if (activeGatt === gatt && _state.value.isConnected && hasBleScanPermissions()) {
+                            notifyStatus = enableNotificationsSuspendingWithStatus(gatt, notifyChar)
+                        }
+                    }
+                    appendDiagnostic(
+                        "RE_DISP 01FF0101 notify enabled (status=$notifyStatus)",
+                        isError = notifyStatus != BluetoothGatt.GATT_SUCCESS
+                    )
+                } else {
+                    appendDiagnostic("RE_DISP 01FF0101 notify characteristic missing!", isError = true)
+                }
+
+                if (activeGatt !== gatt || !_state.value.isConnected || txCharacteristic == null) return@launch
+                val addr = activeTargetAddress.orEmpty()
+                knownReDispAddresses.add(addr.uppercase())
+                val isKnown = savedAddress.isNotBlank() && addr.equals(savedAddress, ignoreCase = true)
+                val shouldShowPin = forceShowPinOnReDisp || !isKnown
+                forceShowPinOnReDisp = false
+                delay(TripperReDispProtocol.HANDSHAKE_POST_CCCD_DELAY_MS)
+                if (activeGatt !== gatt || !_state.value.isConnected) return@launch
+                if (shouldShowPin) {
+                    requestShowPin()
+                } else {
+                    runReDispReadySequence(gatt, includeClose = true)
+                }
+                startReDispKeepalive(gatt)
+                return@launch
+            }
+
             // 1. Optional MTU upgrade (non-fatal if Pod ignores or rejects)
             gattOpMutex.withLock {
                 if (activeGatt !== gatt || !hasBleScanPermissions()) return@withLock
@@ -2245,28 +2378,7 @@ class TripperBleManager(private val appContext: Context) {
 
             val telemetryChar = telemetryNotifyCharacteristic
             if (telemetryChar != null && telemetryChar != batChar && hasBleScanPermissions() && activeGatt === gatt) {
-                val notifyStatus = enableNotificationsSuspendingWithStatus(gatt, telemetryChar)
-                if (isReDispSession) {
-                    appendDiagnostic("RE_DISP 01FF0101 notify enabled (status=$notifyStatus)")
-                }
-            }
-
-            // 3a. Native RE_DISP handshake (from re-engineered protocol):
-            //     - New / unpaired pod: send PKT_PIN_SHOW (21 01) so Pod displays 6-digit PIN
-            //     - Known pod: send PKT_CLOSE (21 00), set time (50), ping firmware (03 ×2)
-            //     - Start 1-second keepalive timer repeating the last nav packet when idle
-            if (isReDispSession && activeGatt === gatt && txCharacteristic != null) {
-                writeFrame(TripperReDispProtocol.encodeLoadingScreenFrame(), "RE_DISP · Loading Screen")
-                val addr = activeTargetAddress.orEmpty()
-                val isKnown = savedAddress.isNotBlank() && addr.equals(savedAddress, ignoreCase = true)
-                val curBondState = try { gatt.device.bondState } catch (_: Exception) { BluetoothDevice.BOND_NONE }
-                delay(TripperReDispProtocol.HANDSHAKE_POST_CCCD_DELAY_MS)
-                if (!isKnown || curBondState != BluetoothDevice.BOND_BONDED) {
-                    requestShowPin()
-                } else {
-                    runReDispReadySequence(gatt, includeClose = true)
-                }
-                startReDispKeepalive(gatt)
+                enableNotificationsSuspendingWithStatus(gatt, telemetryChar)
             }
 
             // 3b. Read standard Bluetooth SIG Device Information Service (0x180A) for real firmware version

@@ -443,6 +443,21 @@ class ExampleUnitTest {
             com.example.data.ble.BleConnectionSupport.buildNoResponseHint(8, isBonded = false)
                 .contains("kill switch", ignoreCase = true)
         )
+        assertTrue(com.example.data.ble.BleConnectionSupport.isReDispName("RE_DISP"))
+        assertTrue(com.example.data.ble.BleConnectionSupport.isReDispName("RE-DISP_123"))
+        assertFalse(com.example.data.ble.BleConnectionSupport.isReDispName("Meteor 350"))
+        assertTrue(
+            com.example.data.ble.BleConnectionSupport.shouldUseAppLayerPinPairing(
+                name = "Tripper Pod",
+                isKnownReDispService = true
+            )
+        )
+        assertFalse(
+            com.example.data.ble.BleConnectionSupport.shouldUseAppLayerPinPairing(
+                name = "Generic BLE UART",
+                isKnownReDispService = false
+            )
+        )
         assertTrue(
             com.example.data.ble.BleConnectionSupport.buildNoResponseHint(19, isBonded = true)
                 .contains("Unpair", ignoreCase = true)
